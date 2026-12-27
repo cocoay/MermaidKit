@@ -2,7 +2,7 @@
 import Foundation
 import MermaidLayout
 
-#if canImport(AppKit)
+#if os(macOS)
 import CoreGraphics
 import CoreText
 import AppKit
@@ -254,18 +254,41 @@ enum DiagramRenderer {
         return (size, edgePolylines, draw)
     }
 
+    /// The largest canvas edge the raster and PDF backends allocate, in points.
+    /// Content past it is scaled down to fit (see ``paddedCanvas(size:edgePolylines:)``)
+    /// rather than rejected.
+    static let maxCanvasEdge: CGFloat = 4000
+
     /// Canvas geometry shared by all backends: layout size unioned with
     /// marker-inflated edge routes, padded, with the translation that maps
-    /// content into it. Nil when the diagram is empty or implausibly large.
+    /// content into it. Nil when the diagram is empty.
+    ///
+    /// Content whose bounds exceed ``maxCanvasEdge`` in either dimension is
+    /// scaled to fit instead of refused: the returned `fitScale` (< 1, aspect
+    /// ratio kept) shrinks the drawing into a capped canvas, so a diagram too big to
+    /// draw at full size — a long flowchart, or any diagram pushed over the cap
+    /// by `textScale` (Dynamic Type, host zoom) — still yields an image rather
+    /// than nil. The SVG path never consults this, so vector output stays exact.
     static func paddedCanvas(
         size: CGSize, edgePolylines: [[CGPoint]]
-    ) -> (canvasSize: CGSize, originX: CGFloat, originY: CGFloat)? {
-        guard size.width > 0, size.height > 0, size.width < 4000, size.height < 4000 else { return nil }
+    ) -> (canvasSize: CGSize, originX: CGFloat, originY: CGFloat, fitScale: CGFloat)? {
+        guard size.width > 0, size.height > 0 else { return nil }
         let bounds = contentBounds(size: size, edges: edgePolylines)
-        guard bounds.width < 4000, bounds.height < 4000 else { return nil }
+        let fitScale = min(1, maxCanvasEdge / max(bounds.width, bounds.height))
         let pad: CGFloat = 6
-        return (CGSize(width: bounds.width + pad * 2, height: bounds.height + pad * 2),
-                pad - bounds.minX, pad - bounds.minY)
+        return (CGSize(width: bounds.width * fitScale + pad * 2, height: bounds.height * fitScale + pad * 2),
+                pad - bounds.minX * fitScale, pad - bounds.minY * fitScale, fitScale)
+    }
+
+    /// Places the diagram's draw code in the canvas `paddedCanvas` built: a
+    /// translate into the pad, then — only for content that was scaled to fit —
+    /// the shrink itself, so every point of the plan lands at
+    /// `origin + fitScale × point`.
+    static func placeContent(
+        _ context: CGContext, originX: CGFloat, originY: CGFloat, fitScale: CGFloat
+    ) {
+        context.translateBy(x: originX, y: originY)
+        if fitScale != 1 { context.scaleBy(x: fitScale, y: fitScale) }
     }
 
     /// Wraps a render plan in a caption band when the source carries a
@@ -330,12 +353,15 @@ enum DiagramRenderer {
 
     /// Linux raster backend for an already-parsed diagram (the DOT/terminal
     /// path) — same Cairo pipeline as the source-string entry, no Mermaid parse.
+    /// `metadata` restores the caption (`title`) and accessibility statements a
+    /// source parse would have supplied; empty metadata is the bare model.
     static func renderImage(diagram: MermaidDiagram, title: String?,
-                            theme: DiagramTheme, spacing: DiagramSpacing = .regular) -> PlatformImage? {
+                            theme: DiagramTheme, spacing: DiagramSpacing = .regular,
+                            metadata: DiagramMetadata = DiagramMetadata()) -> PlatformImage? {
         let (size, edgePolylines, draw) = captionedPlan(
             renderPlan(for: diagram, theme: theme, spacing: spacing),
             caption: title, diagram: diagram, theme: theme, textScale: spacing.textScale)
-        guard let (canvasSize, originX, originY) = paddedCanvas(size: size, edgePolylines: edgePolylines) else { return nil }
+        guard let (canvasSize, originX, originY, fitScale) = paddedCanvas(size: size, edgePolylines: edgePolylines) else { return nil }
         // The bitmap surface is whole pixels (ceil), so canvasSize is fractional
         // slightly smaller than the surface. Fill the FULL pixel rect, not
         // canvasSize, or a <1px transparent strip is left along the right/bottom
@@ -348,11 +374,11 @@ enum DiagramRenderer {
         context.setFillColor(resolvedCGColor(theme.canvas))
         context.fill(CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
         context.saveGState()
-        context.translateBy(x: originX, y: originY)
+        placeContent(context, originX: originX, originY: originY, fitScale: fitScale)
         draw(context)
         context.restoreGState()
         var image = PlatformImage(surface: surface, size: canvasSize)
-        image.accessibilityDescription = MermaidAltText.describe(diagram)
+        image.accessibilityDescription = MermaidAltText.describe(diagram, metadata: metadata)
         return image
     }
     #endif
@@ -361,22 +387,25 @@ enum DiagramRenderer {
     /// Rasterizes an already-parsed diagram (no Mermaid parse, no cache) to a
     /// native image, sharing the exact `renderPlan`/`captionedPlan`/`paddedCanvas`
     /// pipeline used for a Mermaid source. The DOT/terminal render path.
+    /// `metadata` restores the caption (`title`) and accessibility statements a
+    /// source parse would have supplied; empty metadata is the bare model.
     static func image(for diagram: MermaidDiagram, title: String?,
-                      theme: DiagramTheme, spacing: DiagramSpacing = .regular) -> PlatformImage? {
+                      theme: DiagramTheme, spacing: DiagramSpacing = .regular,
+                      metadata: DiagramMetadata = DiagramMetadata()) -> PlatformImage? {
         let (size, edgePolylines, draw) = captionedPlan(
             renderPlan(for: diagram, theme: theme, spacing: spacing),
             caption: title, diagram: diagram, theme: theme, textScale: spacing.textScale)
-        guard let (canvasSize, originX, originY) = paddedCanvas(size: size, edgePolylines: edgePolylines) else { return nil }
-        #if canImport(AppKit)
+        guard let (canvasSize, originX, originY, fitScale) = paddedCanvas(size: size, edgePolylines: edgePolylines) else { return nil }
+        #if os(macOS)
         let appearance = NSAppearance(named: theme.prefersDark ? .darkAqua : .aqua)
         let image = NSImage(size: canvasSize, flipped: true) { _ in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
-            context.translateBy(x: originX, y: originY)
+            placeContent(context, originX: originX, originY: originY, fitScale: fitScale)
             let render = { draw(context) }
             if let appearance { appearance.performAsCurrentDrawingAppearance(render) } else { render() }
             return true
         }
-        image.accessibilityDescription = MermaidAltText.describe(diagram)
+        image.accessibilityDescription = MermaidAltText.describe(diagram, metadata: metadata)
         #else
         let traits = UITraitCollection(userInterfaceStyle: theme.prefersDark ? .dark : .light)
         var format = UIGraphicsImageRendererFormat.preferred()
@@ -384,13 +413,31 @@ enum DiagramRenderer {
         let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
         let image = renderer.image { rendererContext in
             traits.performAsCurrent {
-                rendererContext.cgContext.translateBy(x: originX, y: originY)
+                placeContent(rendererContext.cgContext, originX: originX, originY: originY, fitScale: fitScale)
                 draw(rendererContext.cgContext)
             }
         }
+        // UIImage's accessibilityLabel is @MainActor (NSImage's
+        // accessibilityDescription is not), so a label is set only where UIKit
+        // allows one — a render already on the main thread, which is the
+        // SwiftUI/UIKit call site. Off-thread callers go through
+        // `MermaidRenderer.renderImage(diagram:…)`, which applies it on the
+        // main actor after the detached render instead of dropping it.
+        applyNarrationIfOnMainActor(MermaidAltText.describe(diagram, metadata: metadata), to: image)
         #endif
         return image
     }
+
+    #if canImport(UIKit) && !os(macOS)
+    /// Sets a UIKit image's accessibility label from nonisolated render code:
+    /// the label is `@MainActor`, so this labels the image when the caller is
+    /// already on the main thread and does nothing otherwise, rather than
+    /// assuming an isolation UIKit doesn't guarantee.
+    static func applyNarrationIfOnMainActor(_ narration: String, to image: PlatformImage) {
+        guard Thread.isMainThread else { return }
+        MainActor.assumeIsolated { image.accessibilityLabel = narration }
+    }
+    #endif
 
     static func attachmentString(source: String, theme: DiagramTheme,
                                  spacing: DiagramSpacing = .regular) -> NSAttributedString? {
@@ -407,13 +454,13 @@ enum DiagramRenderer {
             let (size, edgePolylines, draw) = captionedPlan(
                 renderPlan(for: diagram, theme: theme, spacing: spacing),
                 caption: metadata.title, diagram: diagram, theme: theme, textScale: spacing.textScale)
-            guard let (canvasSize, originX, originY) = paddedCanvas(size: size, edgePolylines: edgePolylines) else { return nil }
+            guard let (canvasSize, originX, originY, fitScale) = paddedCanvas(size: size, edgePolylines: edgePolylines) else { return nil }
 
-            #if canImport(AppKit)
+            #if os(macOS)
             let appearance = NSAppearance(named: theme.prefersDark ? .darkAqua : .aqua)
             let image = NSImage(size: canvasSize, flipped: true) { _ in
                 guard let context = NSGraphicsContext.current?.cgContext else { return false }
-                context.translateBy(x: originX, y: originY)
+                placeContent(context, originX: originX, originY: originY, fitScale: fitScale)
                 let render = { draw(context) }
                 if let appearance {
                     appearance.performAsCurrentDrawingAppearance(render)
@@ -436,7 +483,7 @@ enum DiagramRenderer {
             let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
             let image = renderer.image { rendererContext in
                 traits.performAsCurrent {
-                    rendererContext.cgContext.translateBy(x: originX, y: originY)
+                    placeContent(rendererContext.cgContext, originX: originX, originY: originY, fitScale: fitScale)
                     draw(rendererContext.cgContext)
                 }
             }
@@ -445,7 +492,7 @@ enum DiagramRenderer {
             // Cost = actual backing bytes, not point-size bytes: UIKit
             // rasterizes at screen scale; AppKit's handler-backed NSImage caches
             // a rep per destination scale (2x assumed) on first draw.
-            #if canImport(AppKit)
+            #if os(macOS)
             let scale: CGFloat = 2
             #else
             let scale = image.scale
@@ -461,13 +508,13 @@ enum DiagramRenderer {
     /// instance out lets an innocent `image.size = fitted` poison every future
     /// cache hit. (UIImage is immutable; no copy needed.)
     private static func attributedString(for entry: Entry) -> NSAttributedString {
-        #if canImport(AppKit)
+        #if os(macOS)
         let image = (entry.image.copy() as? NSImage) ?? entry.image
         #else
         let image = entry.image
         #endif
         if let altText = entry.altText {
-            #if canImport(AppKit)
+            #if os(macOS)
             image.accessibilityDescription = altText
             #else
             // UIImage.accessibilityLabel is @MainActor in the iOS SDK (NSImage's
@@ -515,7 +562,7 @@ enum DiagramRenderer {
         guard let diagram = parse(),
               let image = image(for: diagram, title: nil, theme: theme, spacing: spacing) else { return nil }
         let entry = Entry(image: image, altText: MermaidAltText.describe(diagram))
-        #if canImport(AppKit)
+        #if os(macOS)
         let scale: CGFloat = 2
         #else
         let scale = image.scale

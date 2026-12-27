@@ -9,7 +9,7 @@ JavaScript, no WebView. Parse, lay out, and render **30 Mermaid diagram
 types**, drawn with CoreGraphics/CoreText on Apple platforms and with Silica
 (Cairo/FontConfig) on Linux.
 
-**MermaidKit renders natively on six platforms** — macOS/iOS, Linux, **Android**
+**MermaidKit renders natively on seven platforms** — macOS/iOS, Mac Catalyst, Linux, **Android**
 (Kotlin `Canvas`), **Windows/.NET** (SkiaSharp), **WebAssembly**, and **Flutter**
 (Dart `CustomPainter`) — from one Swift layout core, plus **any bare surface** (a
 Raspberry Pi framebuffer, an SDL2/GPU window) via the platform-free raw raster. A
@@ -32,7 +32,7 @@ Add the package with SwiftPM, then depend on the `MermaidRender` product (or
 `MermaidLayout` alone for headless parsing and layout):
 
 ```swift
-.package(url: "https://github.com/2389-research/MermaidKit.git", from: "2.7.1")
+.package(url: "https://github.com/2389-research/MermaidKit.git", from: "2.13.0")
 ```
 
 ```swift
@@ -93,7 +93,7 @@ see [SVG export](#svg-export-and-the-renderscene-ir)).
 Every type, rendered by MermaidKit itself, one image per diagram (light and
 dark): **[docs/GALLERY.md](docs/GALLERY.md)**.
 
-## Native on six platforms (and any bare surface)
+## Native on seven platforms (and any bare surface)
 
 One Swift layout core; a thin native renderer per platform. The parse → layout →
 `RenderScene` pipeline is platform-free, so it cross-compiles to every target and
@@ -105,7 +105,7 @@ JSON; each platform paints it.
 
 | Platform | Renderer | Bridge | Get it |
 |---|---|---|---|
-| macOS / iOS / visionOS | CoreGraphics / CoreText | in-process | `import MermaidRender` |
+| macOS / iOS / Mac Catalyst / visionOS | CoreGraphics / CoreText | in-process | `import MermaidRender` |
 | Linux | Silica (Cairo/FontConfig) | in-process | `LinuxRaster` trait |
 | **Android** | Kotlin `Canvas` (Skia) | JNI → `.so` | `implementation("ai.2389:mermaidkit-android:…")` via `mavenLocal()` until it's on Maven Central — [`android/`](android/) |
 | **Windows / .NET** | SkiaSharp | P/Invoke → `.dll` | `MermaidKit` .NET library (NuGet package planned) — [`windows/`](windows/) |
@@ -197,13 +197,21 @@ mermaid.js, and the failure mode is deliberate:
 
 - **Unknown diagram dialects** → `MermaidParser.parse` returns `nil`; hosts
   show the fenced source (that's what `MermaidView` does), and
-  `MermaidParser.diagnose` explains why — with a did-you-mean for typos.
+  `MermaidParser.diagnose` explains why — with a did-you-mean for typos. A
+  header that only *begins* with a type's name (`mindmapx`, `pieChart`) is a
+  near miss: it still draws as that type, and `diagnose` returns a `.note` at
+  its line saying which — for all 30 types, not just flowcharts.
 - **Flowchart statements it can't read** → left out of the diagram, and
   `MermaidParser.diagnose` returns a `.note` for each, at its line, so a host
-  can show the source instead of a diagram with parts missing.
+  can show the source instead of a diagram with parts missing. (A flowchart's
+  statements are its own unit; the near-miss header note above is the one the
+  other 29 types get.)
 - **Styling/interaction directives** (`%%{init:}%%`, `classDef`/`class`,
   `style`, `linkStyle`, `click`) → **ignored, not fatal**: the diagram still
   parses and renders with MermaidKit's own theme. Ditto comments (`%%`).
+  `diagnose(_:includeIgnoredStyling:)` reports the styling lines it ignored
+  (as `.info`, opt-in — notes still mean "show the source instead"),
+  including inline `:::class` bindings.
 - **Structural syntax that goes beyond the core** — much of it works:
   YAML front-matter (all types — the `title:` renders as mermaid.js's
   centred caption, other keys like `config:` are tolerated and ignored);
@@ -337,6 +345,11 @@ nodes, `NaN`/`Infinity`/`1e308` values, CRLF, RTL text. An adversarial suite
 of it in CI. Numeric input is sanitized at the parser boundary
 (non-finite rejected, magnitude clamped) so geometry can't be poisoned.
 
+Oversized output degrades honestly too: a diagram whose layout exceeds the
+4000 pt canvas cap **scales to fit** (aspect ratio kept) instead of silently
+returning `nil` from the raster/PDF entry points — the same source `svg()`
+renders is never the one that vanishes.
+
 ## Terminal rendering (experimental)
 
 `mermaidkit-term` is a CLI that renders Mermaid, DOT, Dippin, or `git log` source
@@ -403,11 +416,11 @@ CLI:
   (frames, polylines). Text measurement is injected (`DiagramTextMeasurer`),
   so layout is fully testable without a display server.
 - **MermaidRender** — CoreGraphics/CoreText drawing on macOS 13+, iOS 16+,
-  and visionOS 1+, and optional Silica (Cairo/FontConfig) drawing on Linux.
+  Mac Catalyst 16+, and visionOS 1+, and optional Silica (Cairo/FontConfig) drawing on Linux.
   The Linux raster backend is behind the `LinuxRaster` **package trait** (default
   OFF): a `from:`-pinned consumer resolves a Silica-free graph on every platform
   — no unstable branch dependency, and Apple hosts never fetch the Cairo/PureSwift
-  stack. Linux users opt in with `.package(url: …, from: "2.7.1", traits:
+  stack. Linux users opt in with `.package(url: …, from: "2.13.0", traits:
   ["LinuxRaster"])` (or `swift build --traits LinuxRaster`). Building requires
   Xcode 26 / Swift 6.2 (package traits, and Silica's graph when enabled, set that
   toolchain floor). The styling inputs are `DiagramTheme` (six colors, a
@@ -499,8 +512,62 @@ the WebAssembly build
 - `MermaidParser.parse(_:)`, `MermaidDiagram.typeName`, and the per-type
   layout engines are public for hosts that want geometry without pixels.
 - `MermaidParser.diagnose(_:)` — why a source failed to parse, with line
-  numbers and did-you-mean suggestions for typo'd headers; for a flowchart
-  that parses, a `.note` for each statement it left out.
+  numbers and did-you-mean suggestions for typo'd headers; for a source that
+  parses, a `.note` at the line of a header that only begins with a type's
+  name (any of the 30 types) and, in a flowchart, for each statement it left
+  out — including an unquoted bracket left open, whose following line was
+  read as label text. Pass `includeIgnoredStyling: true` for `.info`
+  diagnostics naming the styling lines the renderer ignored.
+- `MermaidParser.analyzePreview(_:)` — one stateless pass over the text a host
+  has *right now* (a Markdown block still being typed, say), returning a
+  `PreviewAnalysis`: the parsed diagram when there is one, the source's
+  metadata even when there isn't, the diagnostics of that same parse and, for
+  a flowchart whose last statement is still arriving, a `.prefix` verdict with
+  the tail it withheld (`pending`: its text, line and offset, exactly as
+  written). Nothing is remembered between calls, so appends, edits, deletions
+  and pastes all need is the current string.
+
+## Streaming previews
+
+MermaidKit renders synchronously and caches by (source, theme, spacing), so a
+host that shows a diagram while its source is still being typed supplies the
+policy: buffer the text, ask `MermaidParser.analyzePreview` about exactly that
+string, render the candidate off-thread with the metadata it carried, and keep
+the frame you already have when nothing newer is safe — or when a newer
+snapshot has already superseded that render.
+
+```swift
+let analysis = MermaidParser.analyzePreview(text)
+if let diagram = analysis.diagram {                    // nil: keep the last frame
+    if let image = await MermaidRenderer.renderImage(  // off the caller's thread
+        diagram: diagram, theme: theme, metadata: analysis.metadata) {
+        show(image)                                     // if it is still the newest
+    }
+}
+status = analysis.pending.map { .typing(line: $0.startLine) } ?? .idle  // set and clear
+report(analysis.diagnostics)                            // errors, notes, or why nothing draws
+```
+
+No debounce interval is required — a snapshot is a pure function of the string,
+so asking on every keystroke is correct, and so is asking occasionally. There
+is no session, no retention and no scheduling in the package: the source
+buffer, the frame on screen and the ticket that decides what may replace it are
+yours. On stream end, report `MermaidParser.diagnose(fullSource)` for the exact
+finished text — a `.prefix` snapshot's diagnostics cover only the part it drew,
+so a genuine error on the last line would otherwise go unmentioned.
+
+Two other ways to take it:
+
+- **Skip the preview.** `MermaidParser.parseWithMetadata` (finished text)
+  returns the diagram plus its front-matter metadata for
+  `renderImage(diagram:theme:spacing:metadata:)` — no analysis, no `.prefix`.
+- **Whole recipe, compiled:**
+  [`Sources/preview-recipe/main.swift`](Sources/preview-recipe/main.swift)
+  (`swift run preview-recipe`) is a whole host: chunked stream, ticket rule for
+  stale completions, keep-on-unsafe, stream-end diagnostics and the
+  skip-the-preview path. The DocC article **Streaming Previews** explains the
+  verdicts, notes vs errors, the flowchart-only recovery limits and why
+  snapshots carry no incremental layout guarantees.
 
 ## Documentation
 
@@ -508,7 +575,8 @@ DocC catalogs ship with the package (Xcode: Product → Build Documentation;
 Swift Package Index hosts them):
 
 - **MermaidRender** — Getting Started · Theming (brand themes, palettes,
-  canvas rules) · Embedding in Text Views
+  canvas rules) · Embedding in Text Views · **Streaming Previews** (the host
+  recipe: snapshots, stale completions, keep-the-last-frame)
 - **MermaidLayout** — Headless Layout (measurer injection, other backends,
   programmatic diagrams) · Scene Geometry and Linting · **Adding a Diagram
   Type** (the full five-file walkthrough)

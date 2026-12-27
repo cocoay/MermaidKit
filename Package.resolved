@@ -1,0 +1,42 @@
+{
+  "originHash" : "7bd373037bb9c36c2a61fa429e14b4f8a7822d7c80dabfd953d655f7a8318fbd",
+  "pins" : [
+    {
+      "identity" : "cairo",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/Cairo.git",
+      "state" : {
+        "branch" : "master",
+        "revision" : "216c1d9af645349a07debce3284b2a6ccf947f23"
+      }
+    },
+    {
+      "identity" : "fontconfig",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/FontConfig.git",
+      "state" : {
+        "revision" : "02b7b628cfff1406731dde5e912e020f0f6f00c1",
+        "version" : "2.0.0"
+      }
+    },
+    {
+      "identity" : "silica",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/Silica.git",
+      "state" : {
+        "branch" : "master",
+        "revision" : "a22a867255590a1b66e5006033ff6cdcf1b0324a"
+      }
+    },
+    {
+      "identity" : "swift-freetype",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/swift-freetype.git",
+      "state" : {
+        "revision" : "971f6dc9f6041508f406cc3cff1f10edd7767e69",
+        "version" : "0.1.1"
+      }
+    }
+  ],
+  "version" : 3
+}

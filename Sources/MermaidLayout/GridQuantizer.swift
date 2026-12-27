@@ -47,8 +47,10 @@ enum GridQuantizer {
         }
 
         // Re-anchor an edge endpoint onto the snapped border of the node it
-        // attached to (the nearest original frame). A point not near any node is
-        // free routing geometry and just snaps to the grid.
+        // attached to (the nearest original frame), or of the group box it
+        // ends on (an edge naming a subgraph), when that border is nearer than
+        // any node. A point near neither is free routing geometry and just
+        // snaps to the grid.
         let orig = layout.nodes.map(\.frame)
         let snapped = nodes.map(\.frame)
         func reanchor(_ p: CGPoint) -> CGPoint {
@@ -58,14 +60,42 @@ enum GridQuantizer {
                 let d = distanceToRect(p, f)
                 if d < bestDist { bestDist = d; best = i }
             }
+            var box = -1
+            var boxDist = CGFloat.greatestFiniteMagnitude
+            for (i, c) in layout.containers.enumerated() {
+                let d = distanceToPerimeter(p, c.frame)
+                if d < boxDist { boxDist = d; box = i }
+            }
+            if box >= 0, boxDist < bestDist, boxDist <= 8 { return projectToPerimeter(p, containers[box].frame) }
             guard best >= 0, bestDist <= 8 else { return snapPoint(p) }
             return projectToPerimeter(p, snapped[best])
+        }
+
+        // Snapping a bend, and growing the box it leaves, can shorten the run
+        // off a node; where that leaves it under an end run (and under what
+        // it was), the bend steps a cell further out, the jog with it, so no
+        // end turns into a hook (`edge-end-hooked`).
+        func keepEndRuns(_ pts: inout [CGPoint], was original: [CGPoint]) {
+            let n = pts.count
+            guard n >= 4, original.count == n else { return }
+            for (tip, bend, next) in [(0, 1, 2), (n - 1, n - 2, n - 3)] {
+                let along = abs(original[tip].x - original[bend].x) < 0.5 // the run is vertical
+                func run(_ p: [CGPoint]) -> CGFloat { along ? abs(p[bend].y - p[tip].y) : abs(p[bend].x - p[tip].x) }
+                let want = Swift.min(run(original), DiagramLayoutEngine.flowchartEndRun)
+                let out: CGFloat = along ? (pts[bend].y >= pts[tip].y ? u : -u) : (pts[bend].x >= pts[tip].x ? u : -u)
+                var steps = 0
+                while run(pts) < want - 0.01, steps < 4 {
+                    if along { pts[bend].y += out; pts[next].y += out } else { pts[bend].x += out; pts[next].x += out }
+                    steps += 1
+                }
+            }
         }
 
         let edges = layout.edges.map { e -> FlowchartLayout.PlacedEdge in
             let start = reanchor(e.start), end = reanchor(e.end)
             var pts = e.points.map(snapPoint)
             if !pts.isEmpty { pts[0] = start; pts[pts.count - 1] = end }
+            keepEndRuns(&pts, was: e.points)
             return FlowchartLayout.PlacedEdge(
                 start: start, end: end, points: pts, label: e.label, dashed: e.dashed,
                 hasArrow: e.hasArrow, backArrow: e.backArrow, head: e.head, thick: e.thick,
@@ -85,6 +115,13 @@ enum GridQuantizer {
         let cx = Swift.min(Swift.max(p.x, r.minX), r.maxX)
         let cy = Swift.min(Swift.max(p.y, r.minY), r.maxY)
         return hypot(p.x - cx, p.y - cy)
+    }
+
+    /// Distance from `p` to `r`'s border, from outside or inside.
+    private static func distanceToPerimeter(_ p: CGPoint, _ r: CGRect) -> CGFloat {
+        let outside = distanceToRect(p, r)
+        guard outside == 0 else { return outside }
+        return Swift.min(Swift.min(p.x - r.minX, r.maxX - p.x), Swift.min(p.y - r.minY, r.maxY - p.y))
     }
 
     /// The point on `r`'s perimeter nearest to `p` (clamp into the rect, then push

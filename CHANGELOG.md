@@ -1,69 +1,549 @@
 # Changelog
 
-## Unreleased
+## 2.13.0 — A preview for the text you have right now
+
+Stateless previews. A host that shows Mermaid while it is still being typed gets
+one call that answers both of its questions about exactly the string it holds —
+what can I draw, and what did the parser set aside or refuse — plus an off-thread
+render that takes the parsed candidate and its metadata. Nothing is remembered
+between calls, and nothing about retention, scheduling or transport enters the
+package. Additive: every existing entry point keeps its behavior, and the
+conformance signature is unchanged.
+
+### Added
+
+- **`MermaidParser.analyzePreview(_:)` → `PreviewAnalysis` (#151).** One
+  stateless pass over a snapshot: the parsed candidate (or none), the source's
+  metadata *even when nothing parses* (closing the `parseWithMetadata` gap),
+  the diagnostics of that same parse, and a verdict — `.complete`, `.prefix` or
+  `.unsafe`. `parse`, `diagnose` and `metadata(in:)` are unchanged; all three
+  now share one internal pass, so a snapshot parses its chart once.
+- **Flowchart tails are withheld, not failed (#152).** A source that ends inside
+  a statement the flowchart lexer can see has no boundary (`A -->`, `A -.->`,
+  `A ~~~`, `A -->|label|`, `A["Ti`, `A -- text`) comes back `.prefix`:
+  `diagram` is the parse of everything before the tail, and `pending` carries
+  the tail's exact text, 1-based line and UTF-8 offset as a suffix of the
+  unmodified input. No closing syntax is invented, and no other dialect claims
+  a tail — an unsupported recovery is not proof of completeness.
+- **`MermaidRenderer.renderImage(diagram:theme:spacing:metadata:)` (#150).** The
+  async twin of the model path: render an already-parsed diagram off the calling
+  thread, carrying the front-matter `title:` (drawn as the caption band) and the
+  `accTitle:`/`accDescr:` statements (leading the accessibility description)
+  that `parseWithMetadata` or `analyzePreview` handed back. The sync
+  `image(diagram:…)` gained the same optional `metadata`; no source-based entry
+  point changed.
+
+### Documentation
+
+- **Streaming Previews** DocC article and a README section: the host owns the
+  source buffer, the frame on screen and the ticket that decides what may
+  replace it. Ask per snapshot (no debounce interval is required or provided),
+  draw a candidate with its metadata, keep the frame you have when the verdict
+  is `.unsafe` or when a newer ask superseded that render, set and clear the
+  typing status from `pending` on every snapshot, and report every snapshot's
+  diagnostics — `.unsafe` included, so a kept frame says why. On stream end,
+  report `MermaidParser.diagnose` of the exact full input, since a `.prefix`
+  snapshot's diagnostics cover only the part it drew, even while an older image
+  remains visible. Notes vs errors, the flowchart-only recovery limits,
+  original line numbers and the absence of incremental layout guarantees are
+  spelled out; the second path (`parseWithMetadata` →
+  `renderImage(diagram:…)`, no preview) is shown alongside it.
+- **Compiled example:** `Sources/preview-recipe/main.swift` (`swift run
+  preview-recipe`) is the recipe as a running host — chunked stream, ticket
+  rule, keep-on-unsafe, stream-end diagnostics, then the skip-the-preview path.
+  It builds on every platform (`#if`-guarded raster, analysis-only where the
+  `LinuxRaster` trait is off) and is not a package product.
+
+### API review
+
+Additive only, under CONTRIBUTING's API-stability stance: two new entry points
+and three new types (`PreviewAnalysis`, its `Verdict` and `Pending`), all `let`
+properties and `Hashable, Sendable`; deliberately not `Codable` — `SceneWire`
+stays the only versioned wire contract. No change to `MermaidParser.parse`,
+`diagnose`, `metadata(in:)`, `ParseDiagnostic.Severity` or any message, and no
+new `MermaidDiagram` case, so no consumer's exhaustive switch changes.
+
+### Tests
+
+- macOS package tests: 715, 0 failures (4 env-gated skips), including
+  `StreamingPreviewRecipeTests` (the recipe's five host rules against the real
+  APIs) and the snapshot suites from #151–#153.
+- `swift run preview-recipe` on Apple silicon: 5-chunk stream
+  (`.complete`, `.complete`, `.prefix`, `.complete`, `.unsafe`) — the `.prefix`
+  snapshot drew the `A --> B` prefix and the `.unsafe` paste kept frame #4 —
+  then the stream-end `diagnose` names `line 1: unknown diagram type 'flowchar'
+  — did you mean 'flowchart'?` against the still-visible older frame, a late
+  completion dropped as superseded, the skip-the-preview path rendering 328×94pt
+  with its caption, and a `@@@` line reported as a `.note` at line 3.
+- **Linux not run on the machine that wrote this entry** (no Docker
+  available), so no Linux figure is claimed: the `linux` CI job
+  (`swift build`/`swift test --traits LinuxRaster`, plus the Silica-free
+  `MermaidLayout` build) is the verification of record and must pass before
+  this release ships.
+
+## 2.12.1 — Treemap labels keep their own `:::`
+
+A patch that carries the treemap fix that missed the v2.12.0 train (PR #141
+was left open while the release went out around it — recovered and merged
+now, so v2.12.1 exists to ship it honestly).
+
+### Fixed
+
+- **treemap-beta: `"A:::B": 5` keeps its text AND its value (#138).** A
+  `:::` inside a quoted label was stripped as a class binding, losing both;
+  `:::` now binds only outside the first quoted segment (`"E": 3:::hot`
+  still strips correctly). The last-colon value rule is locked with tests
+  (the audit row had been stale — already fixed on main).
+
+### Tests
+
+- macOS package tests: 625 (0 failures, 4 env-gated skips).
+
+## 2.12.0 — Coverage: the small silent losses
+
+Five long-standing parser gaps closed — each verified against mermaid.js's
+own parser (the oracle) before implementing, several with a twist. Plus a
+cross-cutting line-endings fix. No rendering behavior changes on Apple; the
+conformance signature is unchanged.
+
+### Fixed
+
+- **pie: a negative-value slice is noted, not silently dropped (#135).**
+  mermaid rejects negative pie values outright, so MermaidKit keeps drawing
+  the rest and `diagnose` now emits a `.note` naming the line (all-negative
+  charts still refuse, like mermaid).
+- **sankey-beta: a zero-value row keeps its nodes and draws a zero-width
+  link (#136).** mermaid keeps the row whole; MermaidKit now does too (the
+  layout's sink rule no longer mis-places a zero-value source).
+- **radar-beta: multiple curves per line parse (#137).** Mermaid's radar
+  grammar is langium-based — a newline is only a separator — so
+  `curve x{1,2,3} curve y{4,5,6}` reads as two curves. The body is now read
+  as a statement stream; an unbalanced quote ends at its line and a keyword
+  after a top-level comma starts a new statement, both matching mermaid's
+  lexer.
+- **treemap-beta: a quoted label keeps its own `:::` (#138).** The reported
+  unquoted-colon truncation was already fixed on main (the audit row was
+  stale — this release locks that rule with tests); the real loss found
+  while probing was `"A:::B": 5` being stripped as a class binding, losing
+  both the text and the value. Fixed: `:::` binds only outside the first
+  quoted segment.
+- **quadrantChart: an empty chart draws the bare grid (#139).** The origin
+  point was never broken (premise verified against the oracle); the real gap
+  was zero-point charts being rejected. Now `quadrantChart` with no points
+  parses and draws the 2×2 grid, exactly like mermaid.
+- **CRLF sources parse like LF (#140).** Windows line endings defeated
+  header dispatch and value parsing on every type; line endings are now
+  normalized once in `parseWithMetadata` and `diagnose`.
+
+### Tests
+
+- macOS package tests: 622 (0 failures, 4 env-gated skips); Linux: 584
+  (2 skipped). 541 layout, 65 render, 16 MermaidKitC.
+
+## 2.11.1 — The parser tells you what it set aside
+
+Two diagnostics upgrades and a Linux-backend port; no rendering behavior
+changes on Apple, and the conformance signature is unchanged.
+
+### Added
+
+- **Unknown-header notes for all 30 types (#125).** A header that only
+  *begins* with a type's name (`mindmapx`, `pieChart`) still parses as that
+  type, and `MermaidParser.diagnose` now returns a `.note` at its line saying
+  which — the same shaped note flowcharts already got. Legitimate suffixed
+  spellings (`pie showData`, `pie title …`, `stateDiagram-v2`, the five `C4*`,
+  the `-beta` types) never trigger it.
+- **Opt-in signal for styling the renderer ignores (#126).**
+  `MermaidParser.diagnose(_:includeIgnoredStyling:)` (default `false` — the
+  default output is unchanged) reports `classDef`/`class`/`style`/`linkStyle`
+  lines, block/treemap/venn variants, and inline `:::class` bindings as a new
+  `.info` severity, in source order. Notes still mean "show the source
+  instead"; `.info` is a separate, filterable channel.
+
+### Changed
+
+- **The Linux/Silica render backend now builds against Silica's
+  `GraphicsContext` API (#130).** The `Package.resolved` pins moved forward
+  (silica `a22a867`, cairo `216c1d9`) and 13 transitive pins left the graph —
+  the PureSwift/Android tree is gone from the LinuxRaster resolve. The
+  Cairo backend is now registered before the first text measurement, fixing
+  a first-render mis-measurement that hit every one-render-per-process
+  invocation (new `FirstRenderDeterminismTests` gates it in CI).
+
+### Tests
+
+- macOS package tests: 606 (0 failures, 4 env-gated skips); Linux: 559
+  (2 skipped). 525 layout, 66 render, 16 MermaidKitC.
+
+## 2.11.0 — Diagrams that refuse nothing
+
+Three fixes where MermaidKit used to hand back nothing, or something you never
+wrote, when a diagram pushed the edges of the parser or the canvas.
+
+### Fixed
+
+- **Oversized diagrams now scale to fit instead of vanishing (#122).** A layout
+  wider or taller than the 4000 pt canvas cap used to make every raster and PDF
+  entry point return `nil` silently — `svg()` drew the same source fine, and
+  turning up Dynamic Type could make an ordinary flowchart disappear. The cap
+  now scales the drawing down to fit (aspect ratio preserved, 6 pt pad kept);
+  content inside the cap is unchanged, and the SVG/SceneWire contract is
+  byte-identical (`COMBINED b26cce4b4a877478` unchanged).
+- **Quoted edge labels no longer draw their quotes (#123).** `-- "sends request"
+  -->` draws `sends request`, matching mermaid.js, for all five link forms.
+- **Labels that span lines, and edge text without spaces, survive (#124).**
+  A quoted label written across two lines (`A["Title` newline `detail"]`) reads
+  as one label instead of being cut in half (it also no longer swallows the
+  statement that follows it); a subgraph title written the same way draws its
+  real text; and `A --text--> B` — inline edge text without surrounding spaces —
+  parses exactly like `A -- text --> B`. This follows mermaid.js's own lexer,
+  which reads unquoted label text across newlines too; when an *unquoted*
+  bracket is left open, the chart still draws (mermaid rejects it) but
+  `diagnose` now emits a note naming the line so nothing is swallowed silently.
+
+### Tests
+
+- macOS package tests: 596 (0 failures, 4 env-gated skips).
+- New `OversizedRenderTests` (7) covering image, PNG, PDF, attachment and text
+  scale 1×/2×, plus a Linux oversized test that exercises Silica's
+  scale-to-fit path end-to-end in the `LinuxRaster` CI job.
+- Flowchart parser: 5 regression tests from the issues' repros, and the
+  mermaid.js oracle differential shows no new divergences.
+
+## 2.10.2 — Every SVG label is well-formed XML
+
+A fix to SVG export, from #119. Output changes only for labels holding one
+of the characters below; the conformance signature is unchanged.
+
+### Fixed
+
+- **SVG export escapes `<` and `&` before a combining mark, and replaces
+  what XML can't hold.** `SVGRenderer` escaped a label one `Character` at a
+  time, but `<` or `&` with a combining mark after it (a `&#769;`, decoded
+  since 2.8) is one `Character`, and it isn't `<`; it was written raw. A C0
+  control other than tab, LF and CR, or U+FFFE / U+FFFF, typed or pasted
+  into a label (an ANSI escape copied from a terminal), reached `<text>` as
+  it was, and XML 1.0 can't hold one even as a reference. Either made the
+  document unparseable. Escaping now walks scalars, and writes U+FFFD for
+  those characters. Reported, with the fix, by @Joseph-Cursio.
+
+## 2.10.1 — Two edges never meet and part on one line
+
+A follow-up to 2.10.0's routing work, from one chart: two edges whose
+lines touched for a few points read as one edge forking. The linter now
+finds it wherever it happens, the router never draws it, and the jog
+ordering 2.10.0 added no longer hooks an end. Layouts change only for
+charts that had either defect; the conformance signature is unchanged.
+
+### Fixed
+
+- **Two edges never meet and part on one line.** `edges-doubled` let two
+  edges share up to 8pt of line, meant for the stubs of edges leaving or
+  meeting one port; but two edges with no end in common that share even a
+  few points draw as one edge forking, and the reader can't tell which goes
+  where (a jog handing off onto another's run, two edges crossing in an X
+  between ports that line up). The rule now allows the 8pt only to edges
+  that share an end (`DiagramLayoutEngine.doubledLimit`). The router keeps
+  to it: ordering a gap's jogs counts such a handoff as worse than any
+  crossing, and where no order clears one, an end run slides along its
+  node's face by up to a track, never past another edge's end or off a
+  decision's vertex. Over the dense and subgraph random charts and the
+  two-row ratchet, such short shared lines fall from 263 to 0.
+- **Ordering jogs never hooks an end.** The jog ordering of 2.10.0 could
+  put a step within an end run of its node; it now refuses that, as every
+  other pass that moves a bend does. Hooked ends over the dense random
+  charts fall from 28 to 0, now asserted exactly, and crossings between
+  edges that share a node in the two-row ratchet from 125 to 110.
+
+## 2.10.0 — Subgraphs that span rows, fans that don't cross, ends that don't hook
+
+Flowchart routing gets a long overdue overhaul. A subgraph's box spans the
+rows its members take when an edge would otherwise point backwards; two
+edges never draw as one; a fan's edges cross far less, and every jog in a
+layer gap takes its track in the order that crosses least; and no edge ends
+on a hook. Two new linter rules find what was wrong deterministically. Over
+3,000 dense random charts, doubled edges fall from 1,246 on 2.9.1 to 0; over
+the fan, gap and hook work alone, routes through a node fall from 73 to 15,
+crossings from 419 to 258, and hooked ends (counted by the new rule) from
+2,530 to 59. Layouts change for the charts these fixes touch: a handful of
+corpus charts, and the cross-platform conformance signature, now
+`b26cce4b4a877478`, the same on every platform.
+
+### Added
+
+- **Two linter rules.** `edge-end-hooked` flags a bending route that leaves
+  or meets a node on a straight run shorter than an arrowhead and the
+  router's shortest step (`DiagramLayoutLinter.minEndRun`, 19.5pt), except a
+  loop and a decision's vertex. `label-cut-by-own-edge` flags a caption that
+  straddles a step of its own route. `DiagramScene.Node.isDecision` marks a
+  decision (a flowchart diamond, a state chart's choice), whose branches
+  fork at its vertices; it is not part of the encoded scene.
+  `DiagramLayoutLinter.minCaptionStub` names the 10pt stub
+  `label-crowds-edge` already used.
+
+### Fixed
+
+- **A C4 relationship that leaves a cycle points down.** C4 rows came from a
+  longest-path pass capped at the element count, so on a cycle such as
+  `a ⇄ b` the nodes climbed to the cap, and a relationship out of the cycle
+  (`b → c`) could no longer push its target below: C sat above B and the
+  arrow ran up. The pass now drops the cycle's back edges first, as
+  flowcharts do, so only a relationship on a cycle points up. A C4 diagram
+  with a cycle may lay out differently; one without a cycle is unchanged.
+  (#102)
+- **Layer assignment ignores self-edges, as documented.** The longest-path
+  seed lifted a node through its own self-edge on every pass, which could
+  leave `x → y` with both ends in one layer. No chart was affected, since
+  every caller already drops self-loops first. (#104)
+
+- **A subgraph's box spans the rows its members take when it must.** A
+  subgraph was always laid out as one box in one row of its parent. When an
+  edge left it and a path came back in (`X → A → Y`, with X and Y in the
+  subgraph and A outside), the box had to sit both above and below A, so an
+  edge on no cycle was drawn back up. Such a subgraph is now laid out with its
+  parent's nodes, as mermaid's is: its box spans the rows its members take,
+  border nodes in each of those rows keep everything else out, and it takes
+  its parent's direction. An edge naming it ends on its box, and its own loop
+  (`S --> S`) goes round its box. Only charts that
+  drew an edge the wrong way change; every other chart lays out exactly as
+  before. (#103)
+
+- **Two edges no longer draw as one.** Where two routes shared a line, the
+  linter's `edges-doubled`, they read as one connector. Two fixes:
+  - A face with more ports than room slid them all along, pushing its first
+    ports past the face's end, where they were clamped back onto their
+    neighbours: two edges into one point, or closer than the minimum gap.
+    Now only those ports move back, keeping the gap; every other port is
+    where it was.
+  - Two unrelated edges could still jog in one track, meet end to end in one
+    column, or share a line where a jog clamped onto a node's face ran along
+    it. A last pass finds exactly the pairs the linter would flag and moves
+    one segment aside, a jog track at a time (a run along a face steps off
+    it on a stub away from the node), only where its neighbours keep their
+    direction, it runs through no node, and no new pair doubles. It runs
+    within each layout, and once more across a subgraph's edges and the ones
+    round it.
+  Over 3,000 seeded random charts, doubled pairs fall from 1,246 to 3, and
+  over 3,000 with subgraphs from 474 to 0; no chart gains a route through a
+  node. Every corpus chart lays out exactly as before, and so does any chart
+  with neither defect.
+
+- **A wide fan's jogs fit in their layer gap.** The edges into one node, and
+  the edges out of one, jog on tracks 10pt apart, one per edge, centred on
+  the gap's middle. A fan wider than the gap had its outer jogs clamped onto
+  the nodes' faces, where they shared a line (from a 7-edge fan in a plain
+  gap). A gap now grows until every track fits an arrowhead clear of each
+  face. A fan's tracks apply only where it meets its hub: an edge jogs on
+  its fan-out's track in the gap it leaves by, on its fan-in's in the gap it
+  enters by, and mid-gap in between, so a long fan widens only the gaps
+  beside its ends. A gap that carries no fan keeps the configured layer gap.
+  Where two edges cross in an X between ports that line up, no whole jog
+  track separates them, so the last separation pass also tries half a
+  track. The issue's 20-edge fan has no doubled line; across 3,000 dense
+  random charts, lint errors fall from 232 to 162 and routes through a node
+  from 73 to 20. Those charts grow taller where a fan needs it; one corpus
+  chart, which stays lint-clean, changes. A fan with more edges than its
+  node's face has room for still crowds their ports nearer than a line
+  apart. (#108)
+
+- **A fan's edges cross one another far less.** A fan's jogs were stacked
+  in cross order across the whole fan, which suits only one side of its hub:
+  on the other, every two edges that jogged crossed, a plain 4-edge fan
+  included. Each side of a hub now takes its fan's tracks from the one
+  nearest the hub, the edge reaching farthest out first, so a lone fan's
+  edges never cross, and edges through the hub's other face spread over
+  their own tracks. Parallel edges go in the order of their ports, so their
+  places in the fan they leave and the one they enter agree instead of
+  cancelling onto the gap's middle. A captioned back edge with one bend now slides the bend toward its
+  arrowhead, as a forward one does, leaving its caption one long run. A run
+  pushed apart from another edge's is no longer pushed into a node. With
+  #108, over 3,000 dense random charts, lint errors fall from 232 on 2.9.1
+  to 79, crossings from 419 to 358, and no two edges share a line; over
+  3,000 with subgraphs, errors fall from 168 to 91. Three corpus charts
+  change, each still lint-clean. (#110)
+
+- **Jogs in a gap take their tracks in the order that crosses least.** Two
+  jogs in one layer gap cross only where one's run passes through the
+  other's step, so which is higher decides it. A last ordering pass keeps
+  each gap's tracks, so its room still holds, and moves one jog at a time to
+  wherever in the order it crosses least. That repairs what ranking each fan
+  alone missed: an edge between adjacent layers jogged on the sum of its
+  places in two fans, which could reverse one of them. A captioned edge's
+  single bend may now stop as short of its source as of its target, where
+  its caption still fits, and a gap that carries a captioned two-cycle
+  (`A -->|go| B`, `B -->|back| A`) holds the caption past a bend at either
+  end. A jog that shares a port with another, as at a decision's vertex,
+  or carries a caption it isn't such a bend for, keeps its track, and no
+  move brings a run within a minimum jog of another edge's. Over 300 seeded
+  random two-row charts, crossings between edges that share a node fall
+  from 186 to 129; over 3,000 dense random charts all crossings fall from
+  358 to 281, and over 3,000 with subgraphs from 225 to 160, with lint
+  errors about level (79 to 81, 91 to 89). Every corpus chart lays out as
+  before. (#112)
+
+- **No edge ends on a hook.** A route that bent within an arrowhead of a
+  node drew a hook: the arrow bent over at its target, or the line kinked
+  against the face it left. A captioned bend stopped exactly an arrowhead
+  short of its target, a fan's outer tracks sat an arrowhead from the
+  faces, and later passes nudged, straightened and grid-snapped bends
+  closer still. A new linter rule, `edge-end-hooked`, now finds every such
+  end from the geometry alone: a bending route must leave and meet its
+  nodes on a straight run of at least an arrowhead and the router's
+  shortest step (19.5pt). Loops, and a decision's vertex, where branches
+  fork at once, are exempt. The layout keeps to it: fan tracks and caption
+  bends stop that far from a face, a captioned bend's gap holds the extra
+  room, separating, straightening and snapping never shorten an end run
+  below it, and a captioned bend that would cross another may go back to
+  its fan track, or stop as short of its source where its caption still
+  fits. Over 3,000 dense random charts, hooked ends fall from 2,530 to 60,
+  and over 3,000 with subgraphs from 1,677 to 87; edge crossings fall
+  too (281 to 258, 160 to 135), and captions on a bend or crossing (30 to
+  6, 36 to 5). A second new rule, `label-cut-by-own-edge`, finds a caption
+  that straddles a step of its own route without covering either corner.
+  Captions that meet one node across one gap and can't stack across the
+  flow, more of them than its face holds, sit one after another along their
+  runs, and their gap holds them all: captions short of a full stub stay
+  about level (36 to 34, 19 to 37), and on a 1,500-chart mixed-shape probe
+  fall from 161 to 112. (#114, #115)
+
+New tests check, over seeded random graphs with cycles, self-loops and
+parallel edges, that an edge on no cycle points strictly down: in the layer
+solver, in C4 diagrams and in flowcharts, nested subgraphs and direction
+overrides included. They also check that no subgraph box overlaps a node
+outside it, and, over 2,000 dense random charts, that no two edges share a
+line.
+
+## 2.9.1 — Captions placed in near-linear time
+
+Charts with many edge captions lay out far faster, with every caption where
+it was. Output for every chart is byte-identical to 2.9.0.
+
+### Fixed
+
+- **Charts with many edge captions lay out far faster.** The caption placer
+  scored every candidate position against every node, caption, bend,
+  crossing and arrowhead in the chart, so its cost grew about n^2.5 with the
+  number of labeled edges: a fan of 320 labeled edges took 18 s (debug
+  build). It now reads only what a spatial grid finds near each candidate,
+  skips a candidate whose unavoidable penalties already lose to the best one
+  so far, counts the bends and crossings in a caption's way without sorting
+  them, and tests only route segments that could cross: the same fan takes
+  0.3 s, 480 labeled edges 0.5 s, and 160 labeled self-loops 0.07 s instead
+  of 4.2 s. The placement is bit for bit what it was: every skipped term was
+  exactly zero and every skipped candidate could not have won, and a test
+  holds the new placer to the old one over real layouts and 300 seeded random
+  ones. (#97, #99, #101)
+
+## 2.9.0 — Mac Catalyst, and self-loops that loop
+
+MermaidRender now builds and runs on Mac Catalyst, and a flowchart edge from
+a node to itself draws as a loop round the node. Additive: no existing call
+changes, and output for every chart in the fixture set is byte-identical to
+2.8.0.
+
+### Added
+
+- **Mac Catalyst.** Catalyst can `import AppKit`, so every
+  `#if canImport(AppKit)` took the AppKit branch there and hit
+  `NSFont.Weight`, `NSColor.withAlphaComponent` and other APIs Catalyst
+  doesn't have. Those checks now test `os(macOS)`, so Catalyst draws with
+  UIKit like iOS; macOS is unchanged. `Package.swift` declares Mac Catalyst
+  17, the floor it already inherited from iOS 17. CI runs the tests on
+  Catalyst too, which also gives the UIKit render path, iOS's, a test host.
+  (#94)
+
+### Fixed
+
+- **A flowchart self-loop draws as a loop.** `A --> A` used to route
+  straight through its own node, with its caption on the box, and it took
+  a face port from the node's real edges, pushing them into jogs. The loop
+  now wraps round the node's cross-far side (the right in `TD`, the bottom
+  in `LR`) with its caption beside the far run, and the row and layer gaps
+  make room for both. Several loops on one node nest outward. A chart with
+  subgraphs used to drop its self-loops altogether; they now draw the same
+  way, inside a subgraph or round one. (#96)
+
+Thanks to @randomor for both.
+
+## 2.8.0 — Flowcharts read like mermaid, down to the label
+
+Flowchart text now reads the way mermaid's does, character by character. Of
+the 1,588 charts the mermaid.js oracle compares, 1,330 read the same as in
+mermaid 12.2.0, and none that mermaid draws is rejected. The recorded
+divergences went from 256 to 19, and what remains is documented. Output for
+every chart in the fixture set is byte-identical to 2.7.1.
+
+### Changed
+
+- **A flowchart with nothing to draw draws empty**, as in mermaid: a header
+  alone (`graph LR;`), or only comments and `classDef`, `class`, `click` or
+  valid `linkStyle` lines. `diagnose` notes "nothing to draw" at the header, so a
+  host can still tell, and alt text reads "Empty flowchart." A chart with
+  nothing drawn and a statement MermaidKit couldn't read, or a header mermaid
+  doesn't accept (`graphical`, `flowchart LR junk`), still doesn't parse; a
+  subgraph's box counts as drawn. **Behavior change:** `parse` used to return
+  nil for these, so hosts that treat nil as "show the source" now get a blank
+  diagram. (#91)
+
+### Fixed
+
+- **Entities read as a browser reads them.** Labels decode every named
+  character reference HTML defines (2,231 names from the WHATWG table, up
+  from 57), the way mermaid's labels reach the reader. The longest name that
+  matches wins, legacy names need no `;` (`&amp more` reads "& more",
+  `&copy 2024` "© 2024"), numeric references need none either (`&#169`), and
+  mermaid's own `#name;` uses the same table (`#notin;` reads "∉"). An
+  unknown `&name;` and control characters stay as written; an unknown
+  `#name;` reads `&name;`, as mermaid shows it. One deliberate difference
+  from mermaid: `&#169;` reads "©", where mermaid shows "&©". (#90)
+- **Reading a label never spells a line break the author didn't write.**
+  Labels are read in one linear scan of the text as written, tags and
+  references alike. Every character a break is made of must be written, side
+  by side: a `<br…>` tag's `<`, `b`, `r` and closing `>`, and both halves of
+  `\n`. Otherwise the reference that supplied one, or the tag dropped between
+  two, stays as written. This fixes breaks spelled by a reference supplying a
+  letter (`<b&#114;>`), by a `<` far from its `>`, and by a dropped tag
+  (`\<i>n`, since 2.6). A dropped tag no longer joins a reference either
+  (`&am<b></b>p;` shows as written). A seeded property test checks the rule
+  over 40,000 labels. Long runs of `&lt;` read about 15× faster. (#90)
+- **A label is text to every step of reading a line.** The statement scanner
+  now also gives each statement's syntax, with its labels masked, and links,
+  `|labels|` and `&` fans are found only there. So an asymmetric node's text
+  can hold `&` and `]` (`B --- S>"a & b"]` was dropped whole, and
+  `x>a & b] -..-> Y` read as one node labeled `a & b] -..-> Y`), and inline
+  link text can hold `-` or `&` (`-- a-b -->`). A node's shape must close
+  where its token ends, so a line that doesn't parse as links is never read
+  as one node with the rest of the line as its label. (#93)
+- **`B&C` is one node**, as in mermaid: `&` joins a fan only between
+  whitespace. (#93)
+- **A start head that doesn't match the end counts toward the link**, as in
+  mermaid: `<---` is two ranks long, like `----`, and `o==>` is solid. (#93)
+- **`style X …` draws node `X`** even if nothing else names it, as in
+  mermaid; the styling itself is still ignored. (#93)
+- **A `linkStyle` that names no link is noted.** Its targets must be indexes
+  of links read before it (`linkStyle 1` after one link names none, nor does
+  `linkStyle nope`). Mermaid rejects such a chart; MermaidKit draws the rest,
+  as before, and `diagnose` now notes the statement. A chart with nothing else
+  in it doesn't parse. (#91)
+- **A header is split on any whitespace**, so `flowchart\tLR` reads
+  left-to-right, as in mermaid. A header with words after its direction, or
+  an unknown keyword, is noted. (#91)
 
 ### Tooling
 
 - **The mermaid.js oracle counts tag-like text as agreeing.** MermaidKit
   shows `List<String>` where a browser hides `<String>` as an element it
   doesn't know, and mermaid shows "List". That's deliberate, so nothing the
-  author wrote disappears, and the oracle now treats it as agreeing instead of
-  as a divergence. The rule only excuses unknown elements: a real tag (`<b>`,
-  `<i>`, `<br>`) and any other difference still count, and the rule checks
-  itself on every run. Its summary line counts the charts it excuses. A tag
-  left unclosed at the end (`-- List<String -->`) counts too.
-
-### Fixed
-
-- **A label is text to every step of reading a line.** The statement
-  scanner now also gives each statement's syntax, its labels masked, and
-  links, `|labels|` and `&` fans are found only there. So an asymmetric
-  node's text can hold `&` and `]` (`B --- S>"a & b"]` was dropped whole;
-  `x>a & b] -..-> Y` read as one node labeled `a & b] -..-> Y`), and inline
-  link text can hold `-` or `&` (`-- a-b -->`). A node's shape must close
-  where its token ends, so a line that doesn't parse as links is never read
-  as one node with the rest of the line as its label.
-- **`B&C` is one node**, as in mermaid: `&` joins a fan only between
-  whitespace.
-- **A start head that doesn't match the end counts toward the link**, as in
-  mermaid: `<---` is two ranks long, like `----`, and `o==>` is solid.
-- **`style X …` draws node `X`** even if nothing else names it, as in
-  mermaid; the styling itself is still ignored.
-
-- **A flowchart with nothing to draw draws empty**, as in mermaid: a header
-  alone (`graph LR;`), or only comments and `classDef`, `class`, `linkStyle`
-  or `click` lines.
-  `diagnose` notes "nothing to draw" at the header, so a host can still tell,
-  and alt text reads "Empty flowchart." A flowchart with nothing drawn and a
-  statement MermaidKit couldn't read still doesn't parse (a subgraph's box
-  counts as drawn). **Behavior change:** `parse`
-  used to return nil for these; hosts that treat nil as "show the source"
-  now get a blank diagram.
-- **A `linkStyle` that names no link is noted.** Its index must name a link
-  read before it (`linkStyle 1` after one link names none); mermaid rejects
-  such a chart. MermaidKit draws the rest, as before, and `diagnose` now
-  notes the statement; a chart with nothing else in it doesn't parse.
-
-- **Entities read as a browser reads them.** Labels decode every named
-  character reference HTML defines (2,231 names, from the WHATWG table, up
-  from 66), the way mermaid's labels reach the reader: the longest name that
-  matches wins, legacy names need no `;` (`&amp more` reads "& more",
-  `&copy 2024` "© 2024"), numeric references need none either (`&#169`), and
-  mermaid's own `#name;` uses the same table (`#notin;` reads "∉"). Unknown
-  names and control characters still stay as written. One deliberate
-  difference from mermaid: `&#169;` reads "©", where mermaid 12.2.0 shows
-  "&©". The mermaid oracle's known divergences drop from 256 to 224. Output
-  for every chart in the fixture set is byte-identical to 2.7.1.
-- **Reading a label never spells a line break the author didn't write.**
-  Labels are now read in one linear scan of the text as written, tags and
-  references alike. Every character a break is made of must be written, side
-  by side: a `<br…>` tag's `<`, `b`, `r` and closing `>`, and both halves of
-  `\n`. Otherwise the reference that supplied one, or the tag dropped between
-  two, stays as written. This fixes breaks spelled by a reference supplying a
-  letter (`<b&#114;>`), by a `<` far from its `>`, and by a dropped tag
-  (`\<i>n`, since 2.6). A dropped tag also no longer joins a reference:
-  `&am<b></b>p;` shows as written. A seeded property test checks the rule
-  over 40,000 labels. Long runs of `&lt;` read about 15× faster.
+  author wrote disappears. The rule excuses only elements the HTML parser
+  doesn't know, including one left unclosed at the end (`-- List<String -->`):
+  a real tag (`<b>`, `<svg>`, `<br>`) and any other difference still count.
+  The rule checks itself on every run, and the summary counts the charts it
+  excuses. (#92)
+- **What the oracle still records is documented.** 18 of the 19 remaining
+  divergences come from one mermaid quirk MermaidKit doesn't copy: before it
+  parses, mermaid deletes the last `;` of any line matching
+  `style.*:\S*#.*;`, so a line that mentions a node named `styleguide` loses
+  a label's `;`. (#93)
 
 ## 2.7.1 — Every word, every line, every box
 

@@ -10,7 +10,7 @@ extension DiagramLayoutEngine {
 
     // MARK: Flowchart (layered / Sugiyama-style)
 
-    private static let flowchartMargin: CGFloat = 12
+    static let flowchartMargin: CGFloat = 12
     private static let flowchartLayerGap: CGFloat = 56
     private static let flowchartNodeGap: CGFloat = 26
     /// Cross-axis breadth a dummy node reserves — a narrow channel a long edge
@@ -20,11 +20,15 @@ extension DiagramLayoutEngine {
     /// 2×corner-radius (5) + arrowhead half-width (~7) + clearance.
     private static let flowchartPortSep: CGFloat = 20
     /// Track spacing for concurrent edge jogs crossing the same layer gap.
-    private static let flowchartJogTrack: CGFloat = 10
+    static let flowchartJogTrack: CGFloat = 10
     /// A cross-axis step at or below this reads as a needless zag, not a real
     /// jog — below the port/track separations (20/10) it can never be one, so
     /// `straightenJogs` collapses it onto a straight run.
     static let flowchartMinJog: CGFloat = 8
+    /// The shortest straight run a bending route leaves or meets a node on:
+    /// an arrowhead and the shortest step, so no end reads as a hook
+    /// (`edge-end-hooked`).
+    static let flowchartEndRun: CGFloat = flowchartArrowheadLen + flowchartMinJog
     /// Minimum visible connector stub on each side of an edge label: a labeled
     /// edge reserves `labelExtent + 2*stub` along its straight run so the line
     /// always reads on both sides of the caption. Shared by BOTH routers — the
@@ -126,7 +130,10 @@ extension DiagramLayoutEngine {
 
     static func layoutFlat(_ chart: Flowchart, measure: DiagramTextMeasurer,
                            spacing: DiagramSpacing = .regular,
-                           sizeOverrides: [String: CGSize] = [:]) -> FlowchartLayout {
+                           sizeOverrides: [String: CGSize] = [:],
+                           blocks: [FlowBlock] = [],
+                           clips: [Int: (from: Int?, to: Int?)] = [:],
+                           blockLoops: [(block: Int, edge: Flowchart.Edge)] = []) -> FlowchartLayout {
         let flowchartMargin = spacing.resolvedMargin(base: Self.flowchartMargin)
         let flowchartLayerGap = spacing.resolvedLayerGap(base: Self.flowchartLayerGap)
         let flowchartNodeGap = spacing.resolvedNodeGap(base: Self.flowchartNodeGap)
@@ -176,12 +183,15 @@ extension DiagramLayoutEngine {
         var chains: [[String]] = []
         var segmentEdges: [(String, String)] = []
         var dummies: Set<String> = []
+        var dummyEdge: [String: Int] = [:]
         for (index, edge) in chart.edges.enumerated() {
             guard let lu = layerOf[edge.from], let lv = layerOf[edge.to] else { chains.append([]); continue }
             let lo = min(lu, lv), hi = max(lu, lv)
             if hi - lo <= 1 {
                 chains.append([edge.from, edge.to])
-                segmentEdges.append((edge.from, edge.to))
+                // A self-loop links no two nodes, so it must not count as a
+                // neighbour in ordering or chain straightening.
+                if edge.from != edge.to { segmentEdges.append((edge.from, edge.to)) }
                 continue
             }
             var midByLayer: [(layer: Int, id: String)] = []
@@ -190,6 +200,7 @@ extension DiagramLayoutEngine {
                 layers[layer].append(dummy)
                 sizes[dummy] = CGSize(width: dummyBreadth, height: 1)
                 dummies.insert(dummy)
+                dummyEdge[dummy] = index
                 midByLayer.append((layer, dummy))
             }
             let mids = (lu < lv ? midByLayer : midByLayer.reversed()).map(\.id)
@@ -201,14 +212,58 @@ extension DiagramLayoutEngine {
         // 3. Order every layer (real + dummy) by barycenter; 4. assign cross
         // coordinates with Brandes–Köpf so chains and dummy channels align into
         // straight runs (the cross axis is x for TD, y for LR).
-        let ordered = barycenterOrder(layers: layers, edges: segmentEdges)
+        // Unfolded subgraphs (#103): each spans its members' layers, with a
+        // border node either side in every one, and orders as a block.
+        var plan: BlockPlan?
+        if !blocks.isEmpty {
+            var p = planBlocks(blocks, layerOf: layerOf)
+            for (dummy, index) in dummyEdge {
+                let edge = chart.edges[index]
+                if let b = p.common(p.blockOf[edge.from], p.blockOf[edge.to]) { p.blockOf[dummy] = b }
+            }
+            for (id, side) in p.border {
+                let b = side.left && horizontal ? clusterHeader(measure) : 0
+                sizes[id] = horizontal ? CGSize(width: 1, height: b) : CGSize(width: b, height: 1)
+            }
+            plan = p
+        }
+        var ordered = plan.map { blockedBarycenterOrder(layers: layers, edges: segmentEdges, plan: $0) }
+            ?? barycenterOrder(layers: layers, edges: segmentEdges)
+        let selfLoops = selfLoopPaths(chart, sizes: sizes, horizontal: horizontal, measure: measure)
+        // A looped node keeps its loop and caption clear of its row
+        // neighbours: a blank stand-in right after it in its layer, on the
+        // cross-far side where the loop runs, holds the space out to the
+        // caption's outer edge. Nothing is reserved on the near side.
+        for (index, loop) in selfLoops.sorted(by: { $0.key < $1.key }) where loop.isOutermost {
+            guard let layer = layerOf[loop.node],
+                  let at = ordered[layer].firstIndex(of: loop.node) else { continue }
+            let room = "\u{a7}loop\(index)"
+            let breadth = max(0, loop.clearance - flowchartLabelGap - flowchartNodeGap)
+            sizes[room] = horizontal ? CGSize(width: 1, height: breadth) : CGSize(width: breadth, height: 1)
+            ordered[layer].insert(room, at: at + 1)
+        }
         var crossBreadth: [String: CGFloat] = [:]
         for layer in ordered {
             for id in layer { crossBreadth[id] = horizontal ? (sizes[id]?.height ?? 0) : (sizes[id]?.width ?? 0) }
         }
+        // A block's borders are chains, layer to layer, that BK aligns like a
+        // long edge's stand-ins, so its sides come out straight.
+        var bkSegments = segmentEdges
+        var bkDummies = dummies
+        if let plan {
+            for (b, span) in plan.span.enumerated() {
+                guard let span else { continue }
+                for left in [true, false] {
+                    for l in span.lo...span.hi {
+                        bkDummies.insert(plan.borderID(b, l, left: left))
+                        if l < span.hi { bkSegments.append((plan.borderID(b, l, left: left), plan.borderID(b, l + 1, left: left))) }
+                    }
+                }
+            }
+        }
         var crossCenter = brandesKoepfX(
-            layers: ordered, segments: segmentEdges, breadth: crossBreadth,
-            dummies: dummies, minGap: flowchartNodeGap)
+            layers: ordered, segments: bkSegments, breadth: crossBreadth,
+            dummies: bkDummies, minGap: flowchartNodeGap)
         // 4b. Straighten near-aligned chains. BK's balancing step averages
         // four candidate alignments, so a node with an off-centre sibling
         // subtree lands NEAR its lone parent's centre but not ON it — a
@@ -219,7 +274,6 @@ extension DiagramLayoutEngine {
         straightenChains(layers: ordered, segments: segmentEdges,
                          breadth: crossBreadth, minGap: flowchartNodeGap,
                          center: &crossCenter)
-
         // Reserve extra main-axis length on a layer boundary that carries a
         // labeled adjacent-layer edge, so the ARROW-FREE run (the straight run
         // minus the arrowhead the head end eats) still fits `labelExtent +
@@ -229,6 +283,16 @@ extension DiagramLayoutEngine {
         // `labelExtent + 2*stub` — we grow the gap up front rather than
         // place-and-hope. Only the boundary the edge actually spans grows.
         var layerGaps = [CGFloat](repeating: flowchartLayerGap, count: max(layerCount, 1))
+        // A captioned two-cycle's edges run side by side across their gap,
+        // and one may bend near its source to keep them uncrossed
+        // (`orderJogsInGaps`): its gap holds the caption past that bend too,
+        // an arrowhead further from the one at its end.
+        var captionedLinks: Set<[String]> = []
+        let decisions = Set(chart.nodes.filter { $0.shape == .diamond }.map(\.id))
+        for edge in chart.edges where !edge.invisible && !(edge.label ?? "").isEmpty && edge.from != edge.to
+            && edge.hasArrow && !edge.backArrow && !decisions.contains(edge.from) && !decisions.contains(edge.to) {
+            captionedLinks.insert([edge.from, edge.to])
+        }
         for edge in chart.edges where !edge.invisible {
             guard let text = edge.label, !text.isEmpty,
                   let lu = layerOf[edge.from], let lv = layerOf[edge.to],
@@ -238,23 +302,219 @@ extension DiagramLayoutEngine {
             let boundary = min(lu, lv)
             let headEat = edge.hasArrow ? flowchartArrowheadLen : 0
             let tailEat = edge.backArrow ? flowchartArrowheadLen : 0
+            let either = captionedLinks.contains([edge.from, edge.to]) && captionedLinks.contains([edge.to, edge.from])
+                ? flowchartArrowheadLen : 0
+            // One that bends stops an end run short of its arrowhead, not just
+            // the arrowhead, so it isn't a hook: its gap holds that too.
+            let bends = edge.hasArrow && abs((crossCenter[edge.from] ?? 0) - (crossCenter[edge.to] ?? 0)) > 0.5
+                ? flowchartEndRun - flowchartArrowheadLen : 0
             layerGaps[boundary] = max(
-                layerGaps[boundary], headEat + tailEat + along + 2 * edgeLabelStub)
+                layerGaps[boundary], headEat + tailEat + along + 2 * edgeLabelStub + either + bends)
         }
+        // Captioned edges meeting one node across one gap run side by side
+        // off that face. Where their captions, stacked across the flow, are
+        // more than the face can hold, they sit one after another along their
+        // runs instead (the placer staggers them), and the gap holds them all,
+        // with a stub between and beyond, and the bend and arrowhead past them.
+        var faceCaptions: [String: [CGFloat]] = [:], faceBreadth: [String: CGFloat] = [:]
+        var faceGap: [String: Int] = [:]
+        for edge in chart.edges where !edge.invisible && edge.from != edge.to {
+            guard let text = edge.label, !text.isEmpty,
+                  let lu = layerOf[edge.from], let lv = layerOf[edge.to], abs(lu - lv) == 1 else { continue }
+            let sz = measure(text, labelFontSize)
+            let (along, across) = horizontal ? (sz.width + 6, sz.height + 2) : (sz.height + 2, sz.width + 6)
+            for node in [edge.from, edge.to] {
+                let key = "\(node)|\(min(lu, lv))"
+                faceCaptions[key, default: []].append(along)
+                faceBreadth[key, default: 0] += across + 2
+                faceGap[key] = min(lu, lv)
+            }
+        }
+        for (key, alongs) in faceCaptions where alongs.count > 1 {
+            let node = String(key[..<key.lastIndex(of: "|")!])
+            guard let gap = faceGap[key], let breadth = crossBreadth[node], faceBreadth[key]! > breadth else { continue }
+            let stub = DiagramLayoutLinter.minCaptionStub
+            layerGaps[gap] = max(layerGaps[gap], alongs.reduce(0, +) + CGFloat(alongs.count + 1) * stub
+                                 + flowchartEndRun + flowchartArrowheadLen)
+        }
+        // A self-loop's bars stand off the node's main-axis faces into the
+        // neighbouring layer gaps; keep the gap's middle, where other edges
+        // jog, clear of them, and every track a jog takes off that middle for
+        // its fan-in and fan-out (`routeChains`' jog bias, `fanJogBias`, from
+        // the same `jogFanGroups`). A loop in the first or last layer stands
+        // off into the margin instead, which then grows to fit it.
+        let fans = jogFanGroups(chart, chains: chains)
+        var gapJogBias = [CGFloat](repeating: 0, count: max(layerCount, 1))
+        for (target, idxs) in fans.into {
+            for index in idxs {
+                let source = chains[index][0]
+                guard let lu = layerOf[source], let lv = layerOf[target], lu != lv else { continue }
+                // The fan-out's tracks in the gap the edge leaves by, the
+                // fan-in's in the one it enters by.
+                let into = jogSpread(idxs.count), out = jogSpread(fans.outOf[source]?.count ?? 1)
+                let (first, last) = lu < lv ? (lu, lv - 1) : (lu - 1, lv)
+                for (gap, spread) in first == last ? [(first, out + into)] : [(first, out), (last, into)] {
+                    gapJogBias[gap] = max(gapJogBias[gap], spread)
+                }
+            }
+        }
+        // Every one of those tracks fits in its gap, an end run clear of each
+        // face (#108): no jog bends under an arrowhead or against a node. A fan's tracks are spaced by its rank in cross
+        // order, which growing a gap leaves alone, so a gap wide enough here
+        // never clamps a jog onto a node's face, where fans would share it.
+        for gap in gapJogBias.indices where gap < layerGaps.count && gapJogBias[gap] > 0 {
+            layerGaps[gap] = max(layerGaps[gap], 2 * (gapJogBias[gap] + flowchartEndRun))
+        }
+        var leadPad: CGFloat = 0, tailPad: CGFloat = 0
+        for loop in selfLoops.values {
+            guard let layer = layerOf[loop.node] else { continue }
+            func needed(_ gap: Int) -> CGFloat {
+                2 * (loop.excursion + flowchartJogTrack + gapJogBias[gap]) + 4
+            }
+            if layer > 0 { layerGaps[layer - 1] = max(layerGaps[layer - 1], needed(layer - 1)) } else { leadPad = max(leadPad, loop.excursion) }
+            if layer < layerCount - 1 { layerGaps[layer] = max(layerGaps[layer], needed(layer)) } else { tailPad = max(tailPad, loop.excursion) }
+        }
+        // Each block's header and padding take room in the layer gaps
+        // before and after it, so its box clears the rows outside it.
+        var blockChrome: [(lead: CGFloat, tail: CGFloat)] = []
+        let loopRuns = blockLoopRuns(blockLoops, blocks: blocks.count, horizontal: horizontal, measure: measure)
+        if let plan {
+            blockChrome = blockMainChrome(plan, layers: ordered, sizes: sizes, horizontal: horizontal,
+                                          layerGaps: &layerGaps, leadPad: &leadPad, tailPad: &tailPad,
+                                          margin: flowchartMargin, measure: measure, minLength: loopRuns.length)
+        }
+        // Clear each block's rows of everything outside it, wide enough for
+        // its label across the top of a top-down box (the layer gaps above are
+        // all known, and none depends on cross coordinates).
+        if let plan {
+            let minWidth = blocks.map { horizontal ? 0 : measure($0.label, nodeFontSize).width + 16 }
+            // A captioned edge naming a block, to a node beside the box, leaves
+            // it from the side, and is cut at the box: that node stands off by
+            // the caption and a stub either side, as a layer gap would.
+            var apart: [(String, String, CGFloat)] = []
+            for (index, clip) in clips.sorted(by: { $0.key < $1.key }) {
+                let edge = chart.edges[index]
+                guard let text = edge.label, !text.isEmpty, !edge.invisible else { continue }
+                let sz = measure(text, labelFontSize)
+                let along = (horizontal ? sz.height + 2 : sz.width + 6) + 2 * edgeLabelStub
+                    + (edge.hasArrow ? flowchartArrowheadLen : 0) + (edge.backArrow ? flowchartArrowheadLen : 0)
+                for (b, other) in [(clip.from, edge.to), (clip.to, edge.from)] {
+                    guard let b, let span = plan.span[b], let l = layerOf[other],
+                          span.lo <= l, l <= span.hi, plan.blockOf[other].map({ plan.isAncestor(b, of: $0) }) != true,
+                          let row = ordered.first(where: { $0.contains(other) }),
+                          let at = row.firstIndex(of: other),
+                          let left = row.firstIndex(of: plan.borderID(b, l, left: true)) else { continue }
+                    let half = (crossBreadth[other] ?? 0) / 2
+                    if at > left {
+                        apart.append((plan.borderID(b, l, left: false), other, half + along))
+                    } else {
+                        apart.append((other, plan.borderID(b, l, left: true), half + along))
+                    }
+                }
+            }
+            // A block's own loop runs off its cross-far side over the rows its
+            // far run spans: whatever is beyond the box there stands off by the
+            // loop's reach and the caption beside it.
+            if !blockLoops.isEmpty {
+                var bands: [(start: CGFloat, end: CGFloat)] = []
+                var offset = Self.flowchartMargin + leadPad
+                for (li, layer) in ordered.enumerated() {
+                    let size = layer.map { horizontal ? sizes[$0]!.width : sizes[$0]!.height }.max() ?? 0
+                    bands.append((offset, offset + size))
+                    offset += size + (li < layerGaps.count ? layerGaps[li] : (layerGaps.last ?? 0))
+                }
+                for loop in loopRuns.runs {
+                    let b = loop.block
+                    guard let span = plan.span[b], span.hi < bands.count else { continue }
+                    let lead = bands[span.lo].start - blockChrome[b].lead
+                    for l in span.lo...span.hi
+                    where bands[l].end >= lead + loop.near && bands[l].start <= lead + loop.far {
+                        guard let row = ordered.first(where: { $0.contains(plan.borderID(b, l, left: false)) }),
+                              let at = row.firstIndex(of: plan.borderID(b, l, left: false)), at + 1 < row.count else { continue }
+                        let next = row[at + 1]
+                        apart.append((plan.borderID(b, l, left: false), next,
+                                      loop.reach + loop.beside + flowchartNodeGap + (crossBreadth[next] ?? 0) / 2))
+                    }
+                }
+            }
+            clearBlocks(center: &crossCenter, layers: ordered, breadth: crossBreadth,
+                        minGap: flowchartNodeGap, plan: plan, minWidth: minWidth, apart: apart)
+        }
+
         let placement = placeFlowchartFrames(
             layers: ordered, sizes: sizes, crossCenter: crossCenter, horizontal: horizontal,
-            layerGaps: layerGaps)
+            layerGaps: layerGaps, leadPad: leadPad, tailPad: tailPad)
+        var containers: [FlowchartLayout.Container] = []
+        var blockFrames: [CGRect?] = Array(repeating: nil, count: blocks.count)
+        if let plan {
+            for (b, span) in plan.span.enumerated() {
+                guard let span,
+                      let l = placement.frames[plan.borderID(b, span.lo, left: true)],
+                      let r = placement.frames[plan.borderID(b, span.lo, left: false)] else { continue }
+                let lead = placement.bands[span.lo].start - blockChrome[b].lead
+                let tail = placement.bands[span.hi].end + blockChrome[b].tail
+                let frame = horizontal
+                    ? CGRect(x: lead, y: l.minY, width: tail - lead, height: r.maxY - l.minY)
+                    : CGRect(x: l.minX, y: lead, width: r.maxX - l.minX, height: tail - lead)
+                blockFrames[b] = frame
+                containers.append(FlowchartLayout.Container(id: blocks[b].id, label: blocks[b].label,
+                                                            frame: frame, depth: plan.depth[b]))
+            }
+        }
 
         // 5. Route each edge through its chain's waypoints.
-        let (placedEdges, crossLimit) = routeChains(
+        var (placedEdges, crossLimit) = routeChains(
             chart: chart, chains: chains, frames: placement.frames,
             horizontal: horizontal, crossExtent: placement.crossExtent,
-            backEdges: backEdges
+            backEdges: backEdges, selfLoops: selfLoops,
+            gaps: zip(placement.bands, placement.bands.dropFirst()).map { ($0.end, $1.start) },
+            captionRuns: Dictionary(uniqueKeysWithValues: chart.edges.indices.compactMap { index in
+                guard let text = chart.edges[index].label, !text.isEmpty else { return nil }
+                let sz = measure(text, labelFontSize)
+                return (index, (horizontal ? sz.width + 6 : sz.height + 2) + 2 * DiagramLayoutLinter.minCaptionStub)
+            })
         )
+        // An edge naming an unfolded subgraph ranks with one of its nodes,
+        // and ends where it reaches the subgraph's box.
+        for (index, clip) in clips.sorted(by: { $0.key < $1.key }) where index < placedEdges.count {
+            var points = placedEdges[index].points
+            if let b = clip.to, let box = blockFrames[b], let cut = clippedEntering(points, box) { points = cut }
+            if let b = clip.from, let box = blockFrames[b],
+               let cut = clippedEntering(points.reversed(), box) { points = cut.reversed() }
+            let e = placedEdges[index]
+            placedEdges[index] = FlowchartLayout.PlacedEdge(
+                start: points.first!, end: points.last!, points: points,
+                label: e.label, dashed: e.dashed, hasArrow: e.hasArrow, backArrow: e.backArrow,
+                head: e.head, thick: e.thick, invisible: e.invisible)
+        }
 
-        // 6. Place edge labels clear of node boxes and each other.
+        // An unfolded subgraph's own loop: a C off its box's cross-far side,
+        // from its leading corner. Its caption rides its far run, placed with
+        // every other caption.
+        var loopEdges: [FlowchartLayout.PlacedEdge] = []
+        for (loop, (b, edge)) in zip(loopRuns.runs, blockLoops) {
+            guard let box = blockFrames[b] else { continue }
+            let lead = horizontal ? box.minX : box.minY
+            let near = lead + loop.near, far = lead + loop.far
+            let side = horizontal ? box.maxY : box.maxX, out = side + loop.reach
+            func point(main: CGFloat, cross: CGFloat) -> CGPoint {
+                horizontal ? CGPoint(x: main, y: cross) : CGPoint(x: cross, y: main)
+            }
+            let points = [point(main: near, cross: side), point(main: near, cross: out),
+                          point(main: far, cross: out), point(main: far, cross: side)]
+            loopEdges.append(FlowchartLayout.PlacedEdge(
+                start: points[0], end: points[3], points: points, label: edge.label, dashed: edge.dashed,
+                hasArrow: edge.hasArrow, backArrow: edge.backArrow, head: edge.head, thick: edge.thick,
+                invisible: edge.invisible))
+        }
+
+        // 6. Place edge labels clear of node boxes and each other. A
+        // self-loop's caption rides its far run, the run its space was
+        // reserved beside, even where a bar is longer; so does a box's own.
         let labeledEdges = placeEdgeLabels(
-            placedEdges, nodeFrames: chart.nodes.compactMap { placement.frames[$0.id] }, measure: measure
+            placedEdges + loopEdges, nodeFrames: chart.nodes.compactMap { placement.frames[$0.id] }, measure: measure,
+            labelRuns: chart.edges.indices.map { selfLoops[$0] == nil ? nil : SelfLoopPath.farRunSegment }
+                + loopEdges.map { _ in 1 }
         )
 
         let contentCross = crossLimit + flowchartMargin
@@ -273,7 +533,17 @@ extension DiagramLayoutEngine {
             guard let frame = placement.frames[node.id] else { return nil }
             return FlowchartLayout.PlacedNode(id: node.id, label: node.label, shape: node.shape, frame: frame)
         }
-        return FlowchartLayout(size: size, nodes: placedNodes, edges: labeledEdges)
+        for box in containers {
+            size.width = max(size.width, box.frame.maxX + flowchartMargin)
+            size.height = max(size.height, box.frame.maxY + flowchartMargin)
+        }
+        for edge in loopEdges {
+            for p in edge.points {
+                size.width = max(size.width, p.x + flowchartMargin)
+                size.height = max(size.height, p.y + flowchartMargin)
+            }
+        }
+        return FlowchartLayout(size: size, nodes: placedNodes, edges: labeledEdges, containers: containers)
     }
 
     /// Places each edge label centered on the LONGEST straight (axis-aligned)
@@ -289,7 +559,8 @@ extension DiagramLayoutEngine {
     private static func placeEdgeLabels(
         _ edges: [FlowchartLayout.PlacedEdge],
         nodeFrames: [CGRect],
-        measure: DiagramTextMeasurer
+        measure: DiagramTextMeasurer,
+        labelRuns: [Int?] = []
     ) -> [FlowchartLayout.PlacedEdge] {
         let labelSizes = edges.map { edge -> CGSize? in
             // An invisible link draws no label either.
@@ -305,7 +576,8 @@ extension DiagramLayoutEngine {
         // An invisible link is no obstacle: no bend, crossing or tip to avoid.
         let anchors = placeRunLabels(routes: edges.map { $0.invisible ? [] : $0.points },
                                      labelSizes: labelSizes, nodeFrames: nodeFrames,
-                                     headInsets: headInsets, tailInsets: tailInsets)
+                                     headInsets: headInsets, tailInsets: tailInsets,
+                                     labelRuns: labelRuns)
         return zip(edges, anchors).map { edge, anchor in
             anchor.map { placed(edge, at: $0) } ?? edge
         }
@@ -345,19 +617,34 @@ extension DiagramLayoutEngine {
     /// back-arrow head), so the caption centers on the arrow-FREE stretch and
     /// keeps a real stub clear of the arrowhead. Only the terminal runs — the
     /// ones touching the route's first/last point — are shrunk.
+    /// `labelRuns[i]` (default nil) limits route i's caption to that one
+    /// segment, for a route whose space was reserved beside a given run.
     static func placeRunLabels(
         routes: [[CGPoint]],
         labelSizes: [CGSize?],
         nodeFrames: [CGRect],
         headInsets: [CGFloat] = [],
-        tailInsets: [CGFloat] = []
+        tailInsets: [CGFloat] = [],
+        labelRuns: [Int?] = []
     ) -> [CGPoint?] {
+        // Nothing to place: no obstacle needs reading.
+        guard routes.indices.contains(where: { $0 < labelSizes.count && labelSizes[$0] != nil && routes[$0].count >= 2 }) else {
+            return [CGPoint?](repeating: nil, count: routes.count)
+        }
         let obstacles = nodeFrames.map { $0.insetBy(dx: -3, dy: -3) }
         // Fixtures every caption must avoid: the interior bends of every route
         // (a corner) and the points where two routes cross (a junction).
         var bends: [CGPoint] = []
         for pts in routes where pts.count > 2 { bends.append(contentsOf: pts[1..<(pts.count - 1)]) }
         let crossings = routeCrossingPoints(routes)
+        // Every term of a candidate's score is zero for an obstacle that isn't
+        // near it, and adding zero leaves a sum exactly as it was, so each
+        // candidate reads only what a grid finds near it, in the same order as
+        // before: the placement is bit for bit the all-pairs one, in near-linear
+        // time.
+        let obstacleGrid = PlacementGrid(obstacles)
+        let bendGrid = PlacementGrid(points: bends)
+        let crossingGrid = PlacementGrid(points: crossings)
         // Arrowhead tips: the head end of every route (last point). Treated as a
         // small obstacle REGION, not just a point, so a label keeps clear of the
         // arrowhead rather than hugging it. A route's own tips are excluded when
@@ -365,6 +652,7 @@ extension DiagramLayoutEngine {
         let arrowTips: [(route: Int, p: CGPoint)] = routes.indices.compactMap {
             routes[$0].count >= 2 ? ($0, routes[$0].last!) : nil
         }
+        let tipGrid = PlacementGrid(arrowTips.map { CGRect(origin: $0.p, size: .zero) })
         let gap = flowchartLabelGap
 
         // Distance from a point to the nearest edge of a rect (0 inside/on it).
@@ -376,6 +664,11 @@ extension DiagramLayoutEngine {
 
         var anchors = [CGPoint?](repeating: nil, count: routes.count)
         var labelRects: [CGRect] = []
+        var labelGrid = PlacementGrid([])
+        func placeLabel(_ rect: CGRect) {
+            labelGrid.insert(labelRects.count, rect)
+            labelRects.append(rect)
+        }
 
         for i in routes.indices {
             guard let sz = labelSizes[i], routes[i].count >= 2 else { continue }
@@ -390,7 +683,8 @@ extension DiagramLayoutEngine {
             // tail arrowhead so the caption centers on the arrow-free stretch.
             struct Run { let horizontal: Bool; let lo: CGFloat; let hi: CGFloat; let fixed: CGFloat; let index: Int }
             var runs: [Run] = []
-            for k in 0..<(pts.count - 1) {
+            let onlyRun = i < labelRuns.count ? labelRuns[i] : nil
+            for k in 0..<(pts.count - 1) where onlyRun == nil || onlyRun == k {
                 let a = pts[k], b = pts[k + 1]
                 let dx = abs(a.x - b.x), dy = abs(a.y - b.y)
                 guard max(dx, dy) > 0.5 else { continue }
@@ -412,7 +706,7 @@ extension DiagramLayoutEngine {
             guard !runs.isEmpty else {
                 let a = pts[0], b = pts[pts.count - 1]
                 let p = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
-                labelRects.append(CGRect(x: p.x - w / 2, y: p.y - h / 2, width: w, height: h))
+                placeLabel(CGRect(x: p.x - w / 2, y: p.y - h / 2, width: w, height: h))
                 anchors[i] = p; continue
             }
             // Longest run first; segment index breaks ties (deterministic).
@@ -457,6 +751,10 @@ extension DiagramLayoutEngine {
                         for s in [down, up] where abs(s) <= slack { alongShifts.append(s) }
                     }
                 }
+                // A shift offered twice scores the same twice, and only a
+                // strictly lower score wins, so a repeat can't change the pick.
+                var offered: Set<CGFloat> = []
+                alongShifts = alongShifts.filter { offered.insert($0).inserted }
                 let perpNudges: [CGFloat] = [0, perp / 2 + gap / 2, -(perp / 2 + gap / 2)]
                 for da in alongShifts {
                     for dp in perpNudges {
@@ -464,9 +762,30 @@ extension DiagramLayoutEngine {
                         let cx = run.horizontal ? cAlong : run.fixed + dp
                         let cy = run.horizontal ? run.fixed + dp : cAlong
                         let rect = CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
+                        // The score's tail: what this candidate pays however
+                        // clear it is. Every term before it is at least 0, and
+                        // adding the same terms in the same order is monotone,
+                        // so the tail summed from 0 bounds the score from
+                        // below. A candidate whose bound already reaches the
+                        // best can't win (only a strictly lower score does),
+                        // so it isn't scored: the pick is the same.
+                        let stub = min((cAlong - along / 2) - run.lo, run.hi - (cAlong + along / 2))
+                        let offMargin = rect.minX < flowchartMargin || rect.minY < flowchartMargin
+                        func tail(_ score: CGFloat) -> CGFloat {
+                            var score = score
+                            if stub < edgeLabelStub { score += (edgeLabelStub - stub) * 6 }
+                            score += abs(da) * 1.4           // stay at the MIDPOINT
+                            score += abs(dp) * 1.5           // prefer sitting ON the line
+                            score += CGFloat(rank) * 2       // prefer the longer run
+                            if offMargin { score += 1_000 }
+                            return score
+                        }
+                        if haveBest, tail(0) >= bestScore { continue }
                         var score: CGFloat = 0
-                        for o in obstacles { score += overlapArea(rect, o) * 4 }
-                        for l in labelRects {
+                        for k in obstacleGrid.near(rect) { score += overlapArea(rect, obstacles[k]) * 4 }
+                        // A caption adds nothing past `gap` on either axis.
+                        for k in labelGrid.near(rect.insetBy(dx: -gap, dy: -gap)) {
+                            let l = labelRects[k]
                             score += overlapArea(rect, l) * 3
                             // Comfort gap: two captions that don't overlap but sit
                             // within `gap` of each other on BOTH axes still read as
@@ -487,8 +806,10 @@ extension DiagramLayoutEngine {
                             if sep < gap { score += (gap - sep) * 8 }
                         }
                         let probe = rect.insetBy(dx: -1, dy: -1)
-                        for v in bends where probe.contains(v) { score += 120 }
-                        for x in crossings where probe.contains(x) { score += 120 }
+                        // Each adds the same 120, so only how many lie in the probe
+                        // matters (added one at a time, as before).
+                        for _ in 0..<bendGrid.count(in: probe, where: { probe.contains(bends[$0]) }) { score += 120 }
+                        for _ in 0..<crossingGrid.count(in: probe, where: { probe.contains(crossings[$0]) }) { score += 120 }
                         // Arrowhead clearance: a foreign arrowhead tip within the
                         // comfortable gap of the caption frame is an obstacle.
                         // Every foreign tip counts (only this route's own head is
@@ -497,41 +818,70 @@ extension DiagramLayoutEngine {
                         // to be skipped, but the linter's `label-on-fixture` rule
                         // does NOT exempt it — so skipping it here let the placer
                         // pick an anchor that then failed lint. Score all of them.
-                        for tip in arrowTips where tip.route != i {
+                        for k in tipGrid.near(rect.insetBy(dx: -gap, dy: -gap)) where arrowTips[k].route != i {
+                            let tip = arrowTips[k]
                             let d = pointRectDistance(tip.p, rect)
                             if d < gap { score += (gap - d) * 6 }
                         }
-                        // Stub on each side of the caption on this run.
-                        let stub = min((cAlong - along / 2) - run.lo, run.hi - (cAlong + along / 2))
-                        if stub < edgeLabelStub { score += (edgeLabelStub - stub) * 6 }
-                        score += abs(da) * 1.4           // stay at the MIDPOINT
-                        score += abs(dp) * 1.5           // prefer sitting ON the line
-                        score += CGFloat(rank) * 2       // prefer the longer run
-                        if rect.minX < flowchartMargin || rect.minY < flowchartMargin { score += 1_000 }
+                        // Stub on each side of the caption on this run, then
+                        // the rest of the tail.
+                        score = tail(score)
                         if !haveBest || score < bestScore {
                             bestScore = score; best = CGPoint(x: cx, y: cy); haveBest = true
                         }
                     }
                 }
             }
-            labelRects.append(CGRect(x: best.x - w / 2, y: best.y - h / 2, width: w, height: h))
+            placeLabel(CGRect(x: best.x - w / 2, y: best.y - h / 2, width: w, height: h))
             anchors[i] = best
         }
         return anchors
     }
 
     /// The points where two DIFFERENT routes' segments properly cross — the
-    /// junctions a label must not sit on.
-    private static func routeCrossingPoints(_ routes: [[CGPoint]]) -> [CGPoint] {
-        var pts: [CGPoint] = []
+    /// junctions a label must not sit on. A proper crossing lies inside both
+    /// segments' bounding boxes, so only segments whose boxes share a grid
+    /// cell are tested; and two exactly horizontal (or two exactly vertical)
+    /// segments are parallel, which `segmentCrossPoint` never counts, so
+    /// those pairs aren't tested either. The same points, each pair once,
+    /// without testing every pair: routes fanning out of one node share a
+    /// horizontal run, which every pair of them overlaps.
+    static func routeCrossingPoints(_ routes: [[CGPoint]]) -> [CGPoint] {
+        enum Kind { case horizontal, vertical, slanted }
+        var segments: [(route: Int, a: CGPoint, b: CGPoint, kind: Kind)] = []
         for i in routes.indices where routes[i].count >= 2 {
-            for j in routes.indices where j > i && routes[j].count >= 2 {
-                let pi = routes[i], pj = routes[j]
-                for a in 0..<(pi.count - 1) {
-                    for b in 0..<(pj.count - 1) {
-                        if let p = segmentCrossPoint(pi[a], pi[a + 1], pj[b], pj[b + 1]) { pts.append(p) }
-                    }
-                }
+            for k in 0..<(routes[i].count - 1) {
+                let a = routes[i][k], b = routes[i][k + 1]
+                // A point has no direction, so it crosses nothing.
+                guard a != b else { continue }
+                segments.append((i, a, b, a.y == b.y ? .horizontal : a.x == b.x ? .vertical : .slanted))
+            }
+        }
+        func box(_ s: (route: Int, a: CGPoint, b: CGPoint, kind: Kind)) -> CGRect {
+            CGRect(x: min(s.a.x, s.b.x), y: min(s.a.y, s.b.y), width: abs(s.a.x - s.b.x), height: abs(s.a.y - s.b.y))
+        }
+        func grid(_ kind: Kind) -> (grid: PlacementGrid, members: [Int]) {
+            let members = segments.indices.filter { segments[$0].kind == kind }
+            return (PlacementGrid(members.map { box(segments[$0]) }), members)
+        }
+        let vertical = grid(.vertical), slanted = grid(.slanted)
+        var pts: [CGPoint] = []
+        /// Tests `s` against the segments of `others` near it (the lower
+        /// index first, as each pair was always tested; `onlyLater` keeps a
+        /// pair within one kind from being tested twice).
+        func test(_ s: Int, against others: (grid: PlacementGrid, members: [Int]), onlyLater: Bool = false) {
+            for m in others.grid.near(box(segments[s])) {
+                let t = others.members[m]
+                guard segments[t].route != segments[s].route, !onlyLater || t > s else { continue }
+                let (lo, hi) = s < t ? (segments[s], segments[t]) : (segments[t], segments[s])
+                if let p = segmentCrossPoint(lo.a, lo.b, hi.a, hi.b) { pts.append(p) }
+            }
+        }
+        for s in segments.indices {
+            switch segments[s].kind {
+            case .horizontal: test(s, against: vertical); test(s, against: slanted)
+            case .vertical: test(s, against: slanted)
+            case .slanted: test(s, against: slanted, onlyLater: true)
             }
         }
         return pts
@@ -615,8 +965,11 @@ extension DiagramLayoutEngine {
         sizes: [String: CGSize],
         crossCenter: [String: CGFloat],
         horizontal: Bool,
-        layerGaps: [CGFloat]
-    ) -> (frames: [String: CGRect], mainContentEnd: CGFloat, crossExtent: CGFloat) {
+        layerGaps: [CGFloat],
+        leadPad: CGFloat = 0,
+        tailPad: CGFloat = 0
+    ) -> (frames: [String: CGRect], mainContentEnd: CGFloat, crossExtent: CGFloat,
+          bands: [(start: CGFloat, end: CGFloat)]) {
         let margin = flowchartMargin
 
         // Normalize BK's relative coordinates so the min cross edge = margin.
@@ -634,9 +987,11 @@ extension DiagramLayoutEngine {
         let crossExtent = maxCross > minCross ? maxCross - minCross : 0
 
         var frames: [String: CGRect] = [:]
-        var mainOffset = margin
+        var bands: [(start: CGFloat, end: CGFloat)] = []
+        var mainOffset = margin + leadPad
         for (li, layer) in layers.enumerated() {
             let mainSize = layer.map { horizontal ? sizes[$0]!.width : sizes[$0]!.height }.max() ?? 0
+            bands.append((mainOffset, mainOffset + mainSize))
             for id in layer {
                 let size = sizes[id]!
                 let center = (crossCenter[id] ?? 0) + shift
@@ -660,7 +1015,166 @@ extension DiagramLayoutEngine {
             }
         }
 
-        return (frames, mainOffset + margin, crossExtent)
+        return (frames, mainOffset + tailPad + margin, crossExtent, bands)
+    }
+
+    /// The edges `routeChains` spreads over jog tracks, grouped by the node
+    /// each enters (`into`) and the node each leaves (`outOf`): every drawn
+    /// link between two different nodes. A group of n spreads its jogs over
+    /// n tracks centred on the gap's middle, `jogSpread(n)` either way.
+    static func jogFanGroups(
+        _ chart: Flowchart, chains: [[String]]
+    ) -> (into: [String: [Int]], outOf: [String: [Int]]) {
+        var into: [String: [Int]] = [:], outOf: [String: [Int]] = [:]
+        for (index, edge) in chart.edges.enumerated() where !edge.invisible && index < chains.count {
+            let chain = chains[index]
+            guard chain.count >= 2, chain[0] != chain[chain.count - 1] else { continue }
+            into[chain[chain.count - 1], default: []].append(index)
+            outOf[chain[0], default: []].append(index)
+        }
+        return (into, outOf)
+    }
+
+    /// How far each edge's jogs move off its layer gaps' middle, so the
+    /// edges of one fan (those leaving one node, or entering one) take
+    /// distinct tracks `flowchartJogTrack` apart and don't cross (#110). A
+    /// fan of n has n tracks centred on the gap's middle. Its edges on one
+    /// side of its hub take them from the one nearest the hub, in order of
+    /// how far out they reach, the farthest first, so each one's run along
+    /// the main axis stays clear of the others' jogs. The two sides share
+    /// the tracks, as their jogs span cross ranges either side of the hub,
+    /// and so do edges leaving the hub's two faces, which jog in different
+    /// gaps. Jogs stay off the gap's middle, leaving a captioned edge one
+    /// long run. Edges that reach as far, such as parallel edges, go in the
+    /// order of their ports on the hub, farthest out first, so an edge's
+    /// places in the fan it leaves (`out`) and the one it enters (`into`)
+    /// agree. An edge between adjacent layers jogs on the sum of the two in
+    /// one gap, which can reverse a fan's order there; `orderJogsInGaps`
+    /// puts that right (#112). `cross` and `main` give a chain node's centre
+    /// on each axis, and
+    /// `port` where an edge's end meets its node's face, if known.
+    static func fanJogBias(
+        _ chart: Flowchart, chains: [[String]],
+        cross: (String) -> CGFloat?, main: (String) -> CGFloat?,
+        port: (_ edge: Int, _ isSource: Bool) -> CGFloat? = { _, _ in nil }
+    ) -> (out: [CGFloat], into: [CGFloat]) {
+        struct Side: Hashable { var hub: String; var into: Bool; var forward: Bool; var side: Int }
+        var sides: [Side: [(index: Int, reach: CGFloat, outward: CGFloat)]] = [:]
+        let fans = jogFanGroups(chart, chains: chains)
+        for (into, groups) in [(false, fans.outOf), (true, fans.into)] {
+            for (hub, idxs) in groups {
+                for index in idxs {
+                    let chain = chains[index]
+                    let far = into ? chain[chain.count - 2] : chain[1]
+                    guard let hc = cross(hub), let fc = cross(far), let hm = main(hub), let fm = main(far),
+                          cross(chain[0]) != nil, cross(chain[chain.count - 1]) != nil else { continue }
+                    let reach = fc - hc
+                    let side = reach > 0.5 ? 1 : (reach < -0.5 ? -1 : 0)
+                    let outward = CGFloat(side == 0 ? 1 : side) * ((port(index, !into) ?? hc) - hc)
+                    sides[Side(hub: hub, into: into, forward: into ? hm > fm : fm > hm, side: side),
+                          default: []].append((index, abs(reach), outward))
+                }
+            }
+        }
+        // Edges through one face of the hub jog in one gap, and spread over
+        // as many tracks as there are of them.
+        var faceCount: [Side: Int] = [:]
+        for (key, members) in sides {
+            var face = key; face.side = 0
+            faceCount[face, default: 0] += members.count
+        }
+        var out = [CGFloat](repeating: 0, count: chart.edges.count), into = out
+        for (key, members) in sides {
+            var face = key; face.side = 0
+            let spread = jogSpread(faceCount[face] ?? 1)
+            let ordered = members.sorted {
+                $0.reach != $1.reach ? $0.reach > $1.reach
+                    : $0.outward != $1.outward ? $0.outward > $1.outward : $0.index < $1.index
+            }
+            // Toward the hub is up the main axis for a forward edge leaving
+            // it, down for one entering it, and the reverse for a back edge.
+            let toward: CGFloat = key.into == key.forward ? 1 : -1
+            for (rank, member) in ordered.enumerated() {
+                let track = toward * (spread - CGFloat(rank) * flowchartJogTrack)
+                if key.into { into[member.index] = track } else { out[member.index] = track }
+            }
+        }
+        return (out, into)
+    }
+
+    /// How far a fan of `n` edges moves its outermost jog off a gap's middle.
+    static func jogSpread(_ n: Int) -> CGFloat { CGFloat(max(n, 1) - 1) / 2 * flowchartJogTrack }
+
+    /// Geometry of one self-loop (`A --> A`). The loop wraps around the node's
+    /// cross-far side — the right in a top-down chart, the bottom in a
+    /// left-right one: it leaves the exit face near that side, stands off by
+    /// `excursion`, runs past the node at `reach` beyond its far face, and
+    /// comes back into the entry face. That far run spans the node plus both
+    /// standoffs, so it is long enough to carry a caption beside it with a
+    /// full stub each side, which a loop on the node's side face never is.
+    /// Several loops on one node nest outward (`nest` 0 is the innermost),
+    /// each clear of the caption inside it.
+    struct SelfLoopPath {
+        var node: String
+        var nest: Int
+        /// Cross-axis distance from the node's far face to the loop's far run.
+        var reach: CGFloat
+        /// Main-axis distance the loop's bars stand off the node's faces.
+        var excursion: CGFloat
+        /// Cross-axis space beyond the far face this loop, its caption and the
+        /// loops inside it occupy, including the gap to whatever comes next.
+        var clearance: CGFloat
+        var isOutermost: Bool
+        /// The far run's segment in the loop's route (`selfLoopRoute`: exit,
+        /// past the exit face, far run, before the entry face, entry).
+        static let farRunSegment = 2
+    }
+
+    /// How far a loop's far run sits beyond the node, and its bars beyond the
+    /// node's faces, when it carries no caption.
+    private static let selfLoopReach: CGFloat = 24
+    private static let selfLoopStandoff: CGFloat = 12
+
+    /// The path of every self-loop in `chart`, keyed by edge index. Captions
+    /// are sized the way `placeRunLabels` boxes them, so the far run fits the
+    /// caption with a stub each side and `clearance` covers it.
+    static func selfLoopPaths(
+        _ chart: Flowchart, sizes: [String: CGSize], horizontal: Bool,
+        measure: DiagramTextMeasurer
+    ) -> [Int: SelfLoopPath] {
+        var paths: [Int: SelfLoopPath] = [:]
+        var lastOnNode: [String: Int] = [:]
+        // An invisible self-loop draws nothing, so it reserves nothing.
+        for (index, edge) in chart.edges.enumerated() where edge.from == edge.to && !edge.invisible {
+            guard let size = sizes[edge.from] else { continue }
+            var along: CGFloat = 0, across: CGFloat = 0
+            if let text = edge.label, !text.isEmpty {
+                let sz = measure(text, labelFontSize)
+                along = horizontal ? sz.width + 6 : sz.height + 2
+                across = horizontal ? sz.height + 2 : sz.width + 6
+            }
+            let mainSize = horizontal ? size.width : size.height
+            var excursion = max(selfLoopStandoff, (along + 2 * edgeLabelStub - mainSize) / 2)
+            var inner: CGFloat = 0
+            var nest = 0
+            if let previous = lastOnNode[edge.from], var outer = paths[previous] {
+                inner = outer.clearance
+                excursion = max(excursion, outer.excursion + flowchartJogTrack)
+                nest = outer.nest + 1
+                outer.isOutermost = false
+                paths[previous] = outer
+            }
+            let reach = inner + selfLoopReach
+            // The caption rides beside the far run, half a gap off the line
+            // (`placeRunLabels`' perpendicular nudge), then keeps a full gap
+            // to the next thing out.
+            let caption = across > 0 ? flowchartLabelGap / 2 + across : 0
+            paths[index] = SelfLoopPath(
+                node: edge.from, nest: nest, reach: reach, excursion: excursion,
+                clearance: reach + caption + flowchartLabelGap, isOutermost: true)
+            lastOnNode[edge.from] = index
+        }
+        return paths
     }
 
     /// Routes every edge through its dummy-node waypoint chain. The exit/enter
@@ -680,9 +1194,43 @@ extension DiagramLayoutEngine {
         frames: [String: CGRect],
         horizontal: Bool,
         crossExtent: CGFloat,
-        backEdges: Set<Int> = []
+        backEdges: Set<Int> = [],
+        selfLoops: [Int: SelfLoopPath] = [:],
+        gaps: [(lo: CGFloat, hi: CGFloat)] = [],
+        captionRuns: [Int: CGFloat] = [:]
     ) -> (edges: [FlowchartLayout.PlacedEdge], crossLimit: CGFloat) {
         let shapeOf = Dictionary(uniqueKeysWithValues: chart.nodes.map { ($0.id, $0.shape) })
+        var loopCount: [String: Int] = [:]
+        var loopExcursion: [String: CGFloat] = [:]
+        for loop in selfLoops.values {
+            loopCount[loop.node, default: 0] += 1
+            loopExcursion[loop.node] = max(loopExcursion[loop.node] ?? 0, loop.excursion)
+        }
+
+        // Whether a decision's branch toward `next` heads for its cross-far
+        // side, beyond ~15% of its half-breadth (`diamondPort`'s side test).
+        func headsFarSide(_ f: CGRect, toward next: CGPoint) -> Bool {
+            horizontal ? next.y - f.midY > f.height * 0.15 : next.x - f.midX > f.width * 0.15
+        }
+        // A looped decision's branches toward its loops' side each get a slot
+        // on the face they leave (`diamondPort`), in the order they head, so
+        // no two share a point.
+        var farSlot: [Int: (slot: Int, of: Int)] = [:]
+        var farGroups: [String: [(edge: Int, cross: CGFloat)]] = [:]
+        for (index, edge) in chart.edges.enumerated() where !edge.invisible && index < chains.count {
+            let chain = chains[index]
+            guard chain.count >= 2, chain[0] != chain[chain.count - 1], loopCount[chain[0]] != nil,
+                  shapeOf[chain[0]] == .diamond,
+                  let f = frames[chain[0]], let n = frames[chain[1]] else { continue }
+            let next = CGPoint(x: n.midX, y: n.midY)
+            guard headsFarSide(f, toward: next) else { continue }
+            let forward = horizontal ? next.x >= f.midX : next.y >= f.midY
+            farGroups["\(chain[0])|\(forward)", default: []].append((index, horizontal ? next.y : next.x))
+        }
+        for group in farGroups.values {
+            let sorted = group.sorted { ($0.cross, $0.edge) < ($1.cross, $1.edge) }
+            for (slot, member) in sorted.enumerated() { farSlot[member.edge] = (slot, sorted.count) }
+        }
 
         // Projects a cross coordinate onto a node's outline on the chosen face.
         // `isSource` marks the edge's tail (the node it leaves) vs. its head.
@@ -741,8 +1289,17 @@ extension DiagramLayoutEngine {
         // vertices for the branches. An *outgoing* branch whose neighbor sits
         // clearly to a side (beyond ~15% of the half-width) leaves from the
         // west/east vertex with a short stub carrying it out before vertical
-        // routing resumes; otherwise it leaves the south/north vertex.
-        func diamondPort(_ f: CGRect, toward next: CGPoint, isSource: Bool) -> (vertex: CGPoint, stub: CGPoint?) {
+        // routing resumes; otherwise it leaves the south/north vertex. A
+        // decision with self-loops (`farLoops` of them) has its cross-far
+        // vertex inside them, so a branch heading that way leaves the face it
+        // runs from (exit side forward, entry side back) between the loops and
+        // the main-axis vertex (see `selfLoopRoute`), at its `farSlot` there,
+        // clear of the loops, a straight branch and its sibling branches.
+        func diamondPort(
+            _ f: CGRect, toward next: CGPoint, isSource: Bool, farLoops: Int = 0,
+            farSlot: (slot: Int, of: Int) = (0, 1)
+        ) -> (vertex: CGPoint, stub: CGPoint?) {
+            let farT = 0.5 / CGFloat(max(farLoops, 1)) * CGFloat(farSlot.slot + 1) / CGFloat(farSlot.of + 1)
             if !isSource {
                 return horizontal
                     ? (CGPoint(x: next.x <= f.midX ? f.minX : f.maxX, y: f.midY), nil)
@@ -754,6 +1311,9 @@ extension DiagramLayoutEngine {
                 if dy < -eps {
                     let v = CGPoint(x: f.midX, y: f.minY)
                     return (v, next.y < v.y - 1 ? CGPoint(x: v.x, y: next.y) : nil)
+                } else if farLoops > 0, headsFarSide(f, toward: next) {
+                    let x = next.x >= f.midX ? f.maxX - farT * f.width / 2 : f.minX + farT * f.width / 2
+                    return (CGPoint(x: x, y: f.midY + farT * f.height / 2), nil)
                 } else if dy > eps {
                     let v = CGPoint(x: f.midX, y: f.maxY)
                     return (v, next.y > v.y + 1 ? CGPoint(x: v.x, y: next.y) : nil)
@@ -765,6 +1325,9 @@ extension DiagramLayoutEngine {
                 if dx < -eps {
                     let v = CGPoint(x: f.minX, y: f.midY)
                     return (v, next.x < v.x - 1 ? CGPoint(x: next.x, y: v.y) : nil)
+                } else if farLoops > 0, headsFarSide(f, toward: next) {
+                    let y = next.y >= f.midY ? f.maxY - farT * f.height / 2 : f.minY + farT * f.height / 2
+                    return (CGPoint(x: f.midX + farT * f.width / 2, y: y), nil)
                 } else if dx > eps {
                     let v = CGPoint(x: f.maxX, y: f.midY)
                     return (v, next.x > v.x + 1 ? CGPoint(x: next.x, y: v.y) : nil)
@@ -776,9 +1339,13 @@ extension DiagramLayoutEngine {
         // The cross coordinate at which an edge descends out of its source — a
         // decision's vertex/stub, or a plain box's face port clamped toward the
         // next waypoint. Used to line the target port up with the actual run.
-        func sourceExitCross(srcDiamond: Bool, from f: CGRect, toward next: CGPoint) -> CGFloat {
+        func sourceExitCross(
+            srcDiamond: Bool, from f: CGRect, toward next: CGPoint, farLoops: Int = 0,
+            farSlot: (slot: Int, of: Int) = (0, 1)
+        ) -> CGFloat {
             if srcDiamond {
-                let (v, stub) = diamondPort(f, toward: next, isSource: true)
+                let (v, stub) = diamondPort(f, toward: next, isSource: true, farLoops: farLoops,
+                                            farSlot: farSlot)
                 let p = stub ?? v
                 return horizontal ? p.y : p.x
             }
@@ -804,6 +1371,7 @@ extension DiagramLayoutEngine {
             var dstDiamond = false
             var exitBottom = false
             var enterBottom = false
+            var selfLoop: SelfLoopPath?
         }
         var geos = [EdgeGeo](repeating: EdgeGeo(), count: chart.edges.count)
 
@@ -827,6 +1395,23 @@ extension DiagramLayoutEngine {
             g.enterBottom = horizontal ? (g.lastPrev.x > tf.midX) : (g.lastPrev.y > tf.midY)
             g.srcDiamond = shapeOf[chain[0]] == .diamond
             g.dstDiamond = shapeOf[chain[chain.count - 1]] == .diamond
+            if let loop = selfLoops[index], chain.count == 2, chain[0] == chain[1] {
+                // A self-loop leaves the exit face and re-enters the entry face
+                // at their cross-far ends. Wanting past every real port parks
+                // it there and slides the real ports aside; an inner loop sits
+                // nearer the far end than the loops around it, so they never
+                // cross.
+                g.selfLoop = loop
+                g.exitBottom = true
+                g.enterBottom = false
+                geos[index] = g
+                if !g.srcDiamond {
+                    let wanted = CGFloat(1_000_000 - loop.nest)
+                    buckets[faceKey(chain[0], bottom: true), default: []].append((index, true, wanted))
+                    buckets[faceKey(chain[0], bottom: false), default: []].append((index, false, wanted))
+                }
+                continue
+            }
             geos[index] = g
             // An invisible link (`~~~`) routes on its natural channel; it takes
             // no face slot, so it never pushes a drawn edge's port aside.
@@ -843,7 +1428,9 @@ extension DiagramLayoutEngine {
                 // or a single clean bend instead of an S back to the source x.
                 let wanted: CGFloat
                 if g.dummyCenters.isEmpty {
-                    wanted = sourceExitCross(srcDiamond: g.srcDiamond, from: ff, toward: g.firstNext)
+                    wanted = sourceExitCross(srcDiamond: g.srcDiamond, from: ff, toward: g.firstNext,
+                                             farLoops: loopCount[chain[0], default: 0],
+                                             farSlot: farSlot[index] ?? (0, 1))
                 } else {
                     wanted = horizontal ? g.lastPrev.y : g.lastPrev.x
                 }
@@ -878,61 +1465,83 @@ extension DiagramLayoutEngine {
                 for i in 1..<max(pos.count, 1) where pos[i] < pos[i - 1] + minSep {
                     pos[i] = pos[i - 1] + minSep
                 }
+                // Sliding can push the first ports below `lo`, where `attach`
+                // clamps them back up, nearer their neighbours than `minSep`, or
+                // onto them: two edges into one point. Raise just those, keeping
+                // the gap: `minSep` lets every port fit between `lo` and `hi`,
+                // so the block still ends by `hi`.
+                if let first = pos.first, first < lo {
+                    pos[0] = lo
+                    for i in 1..<pos.count where pos[i] < pos[i - 1] + minSep { pos[i] = pos[i - 1] + minSep }
+                }
             }
             for (i, p) in sorted.enumerated() { portCross[portKey(p.edge, p.isSource)] = pos[i] }
         }
 
-        // Give each edge entering the same target a distinct jog track, ordered
-        // by its approach position, so their bend corners don't nest into one
-        // another (the "double corner" where two edges turn into one box).
-        var jogBias = [CGFloat](repeating: 0, count: chart.edges.count)
-        var targetGroups: [String: [Int]] = [:]
-        for index in chart.edges.indices where geos[index].valid && !chart.edges[index].invisible {
-            targetGroups[geos[index].chain[geos[index].chain.count - 1], default: []].append(index)
-        }
-        for idxs in targetGroups.values where idxs.count > 1 {
-            let ordered = idxs.sorted {
-                (horizontal ? geos[$0].lastPrev.y : geos[$0].lastPrev.x)
-                    < (horizontal ? geos[$1].lastPrev.y : geos[$1].lastPrev.x)
-            }
-            let n = ordered.count
-            for (rank, idx) in ordered.enumerated() {
-                jogBias[idx] += (CGFloat(rank) - CGFloat(n - 1) / 2) * flowchartJogTrack
-            }
-        }
+        // Give the edges of each fan distinct jog tracks, so their bend
+        // corners neither nest into one another nor share a line
+        // (`edges-doubled`), and no two of them cross (`fanJogBias`).
+        let (jogOut, jogIn) = fanJogBias(
+            chart, chains: chains,
+            cross: { id in frames[id].map { horizontal ? $0.midY : $0.midX } },
+            main: { id in frames[id].map { horizontal ? $0.midX : $0.midY } },
+            port: { portCross[portKey($0, $1)] })
 
-        // Symmetric fan-OUT separation: edges LEAVING the same source spread
-        // their jog corners over distinct tracks the same way fan-IN edges do.
-        // Without this, two edges from one node to different next-layer targets
-        // put their cross-axis connector on the SAME midpoint channel, so the
-        // two runs overlap and render as a single doubled wire (`edges-doubled`).
-        // Ordered by the direction each edge heads (its `firstNext` cross), so
-        // the corners stack in approach order rather than nesting.
-        var sourceGroups: [String: [Int]] = [:]
-        for index in chart.edges.indices where geos[index].valid && !chart.edges[index].invisible {
-            sourceGroups[geos[index].chain[0], default: []].append(index)
-        }
-        for idxs in sourceGroups.values where idxs.count > 1 {
-            let ordered = idxs.sorted {
-                (horizontal ? geos[$0].firstNext.y : geos[$0].firstNext.x)
-                    < (horizontal ? geos[$1].firstNext.y : geos[$1].firstNext.x)
+        // A self-loop's polyline: out of the exit face, round the node's
+        // cross-far side at `reach`, back into the entry face. A decision has
+        // no face ports, so its loop leaves and re-enters on its two cross-far
+        // sides: the innermost loop at their middles, each loop round it
+        // nearer the main-axis vertices, so nested loops never share a bar.
+        func selfLoopRoute(_ index: Int, _ g: EdgeGeo, _ loop: SelfLoopPath) -> [CGPoint] {
+            let f = g.fromFrame
+            func point(cross: CGFloat, main: CGFloat) -> CGPoint {
+                horizontal ? CGPoint(x: main, y: cross) : CGPoint(x: cross, y: main)
             }
-            let n = ordered.count
-            for (rank, idx) in ordered.enumerated() {
-                jogBias[idx] += (CGFloat(rank) - CGFloat(n - 1) / 2) * flowchartJogTrack
+            func cross(_ p: CGPoint) -> CGFloat { horizontal ? p.y : p.x }
+            let (mainLo, mainHi) = horizontal ? (f.minX, f.maxX) : (f.minY, f.maxY)
+            let (crossMid, crossHi) = horizontal ? (f.midY, f.maxY) : (f.midX, f.maxX)
+            let mainMid = (mainLo + mainHi) / 2
+            let exit: CGPoint, entry: CGPoint
+            if g.srcDiamond {
+                let t = 0.5 / CGFloat(1 + loop.nest)
+                let c = crossMid + t * (crossHi - crossMid)
+                exit = point(cross: c, main: mainHi - t * (mainHi - mainMid))
+                entry = point(cross: c, main: mainLo + t * (mainMid - mainLo))
+            } else {
+                let fallback = horizontal
+                    ? f.maxY - min(f.height * 0.22, f.height / 2)
+                    : f.maxX - min(f.width * 0.22, f.width / 2)
+                exit = attach(g.chain[0], cross: portCross[portKey(index, true)] ?? fallback,
+                              rightOrBottom: true, isSource: true)
+                entry = attach(g.chain[0], cross: portCross[portKey(index, false)] ?? fallback,
+                               rightOrBottom: false, isSource: false)
             }
+            let far = crossHi + loop.reach
+            let past = mainHi + loop.excursion, before = mainLo - loop.excursion
+            // Segment `SelfLoopPath.farRunSegment` is the far run.
+            return [
+                exit,
+                point(cross: cross(exit), main: past),
+                point(cross: far, main: past),
+                point(cross: far, main: before),
+                point(cross: cross(entry), main: before),
+                entry,
+            ]
         }
 
         var routes = [[CGPoint]](repeating: [], count: chart.edges.count)
         for index in chart.edges.indices {
             let g = geos[index]
-            guard g.valid else { continue }
+            // A self-loop routes after every pass below.
+            guard g.valid, g.selfLoop == nil else { continue }
 
             // Head (leaves the source) and tail (enters the target). A decision
             // uses vertex ports; every other shape uses its distributed face port.
             let head: [CGPoint]
             if g.srcDiamond {
-                let (v, stub) = diamondPort(g.fromFrame, toward: g.firstNext, isSource: true)
+                let (v, stub) = diamondPort(g.fromFrame, toward: g.firstNext, isSource: true,
+                                            farLoops: loopCount[g.chain[0], default: 0],
+                                            farSlot: farSlot[index] ?? (0, 1))
                 head = stub.map { [v, $0] } ?? [v]
             } else {
                 let cross = portCross[portKey(index, true)] ?? (horizontal ? g.firstNext.y : g.firstNext.x)
@@ -947,7 +1556,15 @@ extension DiagramLayoutEngine {
                 tail = [attach(g.chain[g.chain.count - 1], cross: cross, rightOrBottom: g.enterBottom, isSource: false)]
             }
 
-            routes[index] = routePolyline(head + g.dummyCenters + tail, horizontal: horizontal, jogBias: jogBias[index])
+            // A fan's tracks matter where it meets its hub: an edge jogs on
+            // its fan-out's track in the gap it leaves by, on its fan-in's in
+            // the gap it enters by, and mid-gap between its long-edge dummies.
+            let first = head.count - 1, last = first + g.dummyCenters.count
+            let (out, into) = (jogOut[index], jogIn[index])
+            routes[index] = routePolyline(head + g.dummyCenters + tail, horizontal: horizontal, jogBias: out + into,
+                                          stepBias: last == first ? nil : { step in
+                step == first ? out : step == last ? into : (first < step && step < last ? 0 : out + into)
+            })
         }
 
         // A labeled adjacent-layer edge whose route makes a single jog splits the
@@ -955,34 +1572,55 @@ extension DiagramLayoutEngine {
         // rides the longer half, so even though the gap was reserved to host
         // `arrowheadLen + labelExtent + 2*stub`, HALF of it can leave under the
         // minimum stub (`label-crowds-edge`). Slide the lone bend toward the
-        // arrowhead end, leaving just the arrowhead's length past it, so the
-        // arrow-FREE half spans the whole reserved run and the caption breathes.
+        // arrowhead end, leaving an end run past it (an arrowhead and the
+        // shortest step, so it isn't a hook), so the arrow-free half spans
+        // nearly the whole reserved run and the caption breathes.
         // Only unlabeled-neutral shapes with a plain one-corner route qualify;
         // diamonds (vertex ports) and multi-corner/dummy routes are left alone.
+        var captionBends: [Int: (natural: CGFloat, source: CGFloat?)] = [:]
         for index in chart.edges.indices {
             let e = chart.edges[index]
             let g = geos[index]
             guard g.valid, g.dummyCenters.isEmpty, !g.srcDiamond, !g.dstDiamond,
-                  e.hasArrow, !e.backArrow, !backEdges.contains(index),
+                  e.hasArrow, !e.backArrow,
                   let text = e.label, !text.isEmpty else { continue }
             var pts = routes[index]
             guard pts.count == 4 else { continue }        // exactly one corner
-            let headEat = flowchartArrowheadLen
+            // A looped target's bars stand off its entry face, so there the
+            // bend stops a jog track short of them instead.
+            let stop = max(flowchartEndRun,
+                           loopExcursion[g.chain[g.chain.count - 1]].map { $0 + flowchartJogTrack } ?? 0)
+            // Where the bend was, on its fan's track: it may go back there.
+            let natural = horizontal ? pts[1].x : pts[1].y
             if horizontal {
                 let x0 = pts[0].x, x3 = pts[3].x
                 guard abs(pts[1].y - pts[2].y) > 0.5,     // it really jogs
-                      abs(x3 - x0) > headEat + 1 else { continue }
-                let jx = x3 > x0 ? x3 - headEat : x3 + headEat
+                      abs(x3 - x0) > stop + 1 else { continue }
+                let jx = x3 > x0 ? x3 - stop : x3 + stop
                 pts[1].x = jx; pts[2].x = jx
             } else {
                 let y0 = pts[0].y, y3 = pts[3].y
                 guard abs(pts[1].x - pts[2].x) > 0.5,
-                      abs(y3 - y0) > headEat + 1 else { continue }
-                let jy = y3 > y0 ? y3 - headEat : y3 + headEat
+                      abs(y3 - y0) > stop + 1 else { continue }
+                let jy = y3 > y0 ? y3 - stop : y3 + stop
                 pts[1].y = jy; pts[2].y = jy
             }
             routes[index] = pts
+            // It may as well stop as short of its source, where the caption
+            // still fits on the run past it, before the arrowhead.
+            let sourceStop = max(flowchartEndRun, loopExcursion[g.chain[0]].map { $0 + flowchartJogTrack } ?? 0)
+            let span = horizontal ? abs(pts[3].x - pts[0].x) : abs(pts[3].y - pts[0].y)
+            let fits = span - sourceStop - flowchartArrowheadLen >= (captionRuns[index] ?? .infinity) - 0.5
+            captionBends[index] = (natural, fits ? sourceStop : nil)
         }
+
+        // The jogs in each layer gap keep their tracks, but take them in the
+        // order that crosses least (#112).
+        orderJogsInGaps(&routes, gaps: gaps, horizontal: horizontal, captionBends: captionBends,
+                        captioned: Set(captionRuns.keys), track: flowchartJogTrack, near: flowchartMinJog,
+                        ignored: Set(chart.edges.indices.filter { chart.edges[$0].invisible || geos[$0].selfLoop != nil }),
+                        endRun: flowchartEndRun,
+                        decisions: chart.nodes.filter { $0.shape == .diamond }.compactMap { frames[$0.id] })
 
         // Separate coincident main-axis runs: two different edges whose runs
         // share a track (an incoming edge's descent and a back edge's channel
@@ -993,7 +1631,8 @@ extension DiagramLayoutEngine {
         let hidden = chart.edges.indices.filter { chart.edges[$0].invisible }
         var drawnRoutes = routes
         for index in hidden { drawnRoutes[index] = [] }
-        separateRuns(&drawnRoutes, horizontal: horizontal, minSep: flowchartPortSep)
+        separateRuns(&drawnRoutes, horizontal: horizontal, minSep: flowchartPortSep,
+                     obstacles: chart.nodes.compactMap { frames[$0.id] })
         for index in hidden { drawnRoutes[index] = routes[index] }
         routes = drawnRoutes
 
@@ -1002,7 +1641,9 @@ extension DiagramLayoutEngine {
         // cell before it resumes straight. Collapse that tiny jog so the run is
         // one straight stretch, never introducing a step where the ends could be
         // joined straight.
-        straightenJogs(&routes, horizontal: horizontal, maxJog: flowchartMinJog)
+        let decisions = chart.nodes.filter { $0.shape == .diamond }.compactMap { frames[$0.id] }
+        straightenJogs(&routes, horizontal: horizontal, maxJog: flowchartMinJog, endRun: flowchartEndRun,
+                       decisions: decisions)
 
         // A back edge that still threads UP THROUGH the node stack (a multi-bend
         // zigzag re-entering the occupied column, with its label crossing the
@@ -1011,10 +1652,33 @@ extension DiagramLayoutEngine {
         // same face. Applied only when the gutter route is node-clear AND has
         // strictly fewer bends AND no more crossings — so a back edge that
         // already routes cleanly on the boundary (few bends) is left alone and
-        // no fixture regresses.
+        // no fixture regresses. The gutter also stays clear of every loop and
+        // the caption beside it.
+        let loops = chart.edges.indices.filter { geos[$0].selfLoop != nil }
+        let loopAreas = loops.compactMap { index -> CGRect? in
+            guard let loop = geos[index].selfLoop, loop.isOutermost else { return nil }
+            let f = geos[index].fromFrame
+            let depth = loop.clearance - flowchartLabelGap
+            return horizontal
+                ? CGRect(x: f.minX - loop.excursion, y: f.maxY, width: f.width + 2 * loop.excursion, height: depth)
+                : CGRect(x: f.maxX, y: f.minY - loop.excursion, width: depth, height: f.height + 2 * loop.excursion)
+        }
         rerouteBackEdgesThroughGutter(
             &routes, backEdges: backEdges, chart: chart, frames: frames,
-            horizontal: horizontal)
+            horizontal: horizontal, obstacles: loopAreas)
+
+        // Self-loops route last: their geometry is fixed by the space reserved
+        // for them, and nudging, straightening or gutter-routing a loop would
+        // pull it back onto its node.
+        for index in loops {
+            if let loop = geos[index].selfLoop { routes[index] = selfLoopRoute(index, geos[index], loop) }
+        }
+
+        // Last, no two edges on one line: whatever still draws doubled moves
+        // aside a track at a time, self-loops and nodes standing fast.
+        separateDoubledRuns(&routes, fixed: Set(loops), ignored: Set(hidden),
+                            obstacles: chart.nodes.compactMap { frames[$0.id] }, track: flowchartJogTrack,
+                            endRun: flowchartEndRun, decisions: decisions)
 
         var placedEdges: [FlowchartLayout.PlacedEdge] = []
         var crossLimit = flowchartMargin + crossExtent
@@ -1057,12 +1721,16 @@ extension DiagramLayoutEngine {
     /// gaps between layers, never across a node's row. `jogBias` shifts each jog
     /// off the gap midpoint (clamped to stay in the gap) so concurrent edges
     /// crossing the same gap can take distinct tracks and their bend corners
-    /// don't nest. Collinear runs are merged so straight edges stay two-point.
-    static func routePolyline(_ waypoints: [CGPoint], horizontal: Bool, jogBias: CGFloat = 0) -> [CGPoint] {
+    /// don't nest; `stepBias`, when given, sets it for each step between
+    /// waypoints instead. Collinear runs are merged so straight edges stay
+    /// two-point.
+    static func routePolyline(_ waypoints: [CGPoint], horizontal: Bool, jogBias: CGFloat = 0,
+                              stepBias: ((Int) -> CGFloat)? = nil) -> [CGPoint] {
         guard waypoints.count >= 2 else { return waypoints }
         var pts: [CGPoint] = [waypoints[0]]
         for i in 0..<(waypoints.count - 1) {
             let a = waypoints[i], b = waypoints[i + 1]
+            let jogBias = stepBias?(i) ?? jogBias
             if horizontal {
                 if abs(a.y - b.y) > 0.5 {
                     let jx = min(max((a.x + b.x) / 2 + jogBias, min(a.x, b.x)), max(a.x, b.x))
@@ -1087,8 +1755,22 @@ extension DiagramLayoutEngine {
     /// interior bends, so shifting its cross coordinate is absorbed by the
     /// connecting cross-axis segments without detaching an endpoint from a box.
     /// A few relaxation passes let a nudge that creates a fresh clash settle.
-    static func separateRuns(_ routes: inout [[CGPoint]], horizontal: Bool, minSep: CGFloat) {
+    /// A nudge never takes a route into one of `obstacles` (the nodes) it was
+    /// clear of: then the other run moves, if it can, or neither does.
+    static func separateRuns(_ routes: inout [[CGPoint]], horizontal: Bool, minSep: CGFloat,
+                             obstacles: [CGRect] = []) {
         let tol: CGFloat = 4
+        let inset = obstacles.map { $0.insetBy(dx: 1, dy: 1) }
+        // The obstacles the run at `i` of `pts` and its two neighbours cross.
+        func blocked(_ pts: [CGPoint], _ i: Int) -> Int {
+            var count = 0
+            for j in max(i - 1, 0)...min(i + 1, pts.count - 2) {
+                let a = pts[j], b = pts[j + 1]
+                let seg = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+                count += inset.filter { $0.intersects(seg) }.count
+            }
+            return count
+        }
         func cross(_ p: CGPoint) -> CGFloat { horizontal ? p.y : p.x }
         func main(_ p: CGPoint) -> CGFloat { horizontal ? p.x : p.y }
         // Is segment (a,b) a main-axis run? (constant cross, changing main.)
@@ -1112,16 +1794,20 @@ extension DiagramLayoutEngine {
                     let ra = runs[a], rb = runs[b]
                     guard abs(ra.c - rb.c) < tol else { continue }          // same track
                     guard min(ra.hi, rb.hi) - max(ra.lo, rb.lo) > tol else { continue } // overlap
-                    let t = ra.movable ? a : (rb.movable ? b : -1)
-                    guard t >= 0 else { continue }
-                    let other = (t == a ? rb : ra)
-                    let s = runs[t]
-                    let dir: CGFloat = s.c >= other.c ? 1 : -1              // push away
-                    let shift = dir * minSep - (s.c - other.c)
-                    routes[s.e][s.i] = offsetCross(routes[s.e][s.i], by: shift, horizontal: horizontal)
-                    routes[s.e][s.i + 1] = offsetCross(routes[s.e][s.i + 1], by: shift, horizontal: horizontal)
-                    runs[t].c += shift
-                    moved = true
+                    for t in [a, b] where runs[t].movable {
+                        let other = (t == a ? rb : ra)
+                        let s = runs[t]
+                        let dir: CGFloat = s.c >= other.c ? 1 : -1          // push away
+                        let shift = dir * minSep - (s.c - other.c)
+                        var pts = routes[s.e]
+                        pts[s.i] = offsetCross(pts[s.i], by: shift, horizontal: horizontal)
+                        pts[s.i + 1] = offsetCross(pts[s.i + 1], by: shift, horizontal: horizontal)
+                        if !inset.isEmpty, blocked(pts, s.i) > blocked(routes[s.e], s.i) { continue }
+                        routes[s.e] = pts
+                        runs[t].c += shift
+                        moved = true
+                        break
+                    }
                 }
             }
             if !moved { break }
@@ -1148,7 +1834,8 @@ extension DiagramLayoutEngine {
         backEdges: Set<Int>,
         chart: Flowchart,
         frames: [String: CGRect],
-        horizontal: Bool
+        horizontal: Bool,
+        obstacles: [CGRect] = []
     ) {
         guard !backEdges.isEmpty else { return }
         func crossHi(_ f: CGRect) -> CGFloat { horizontal ? f.maxY : f.maxX }
@@ -1160,10 +1847,12 @@ extension DiagramLayoutEngine {
         // Gutters and node-clearance use only REAL nodes: dummy channels are
         // invisible reserved space, not obstacles, so the gutter hugs the node
         // stack instead of the widest dummy.
+        // `obstacles` (a self-loop and its caption) bound the gutters and must
+        // be cleared like nodes.
         let realFrames = chart.nodes.compactMap { frames[$0.id] }
         let realIDs = Set(chart.nodes.map(\.id))
-        guard let gutterEast = realFrames.map(crossHi).max().map({ $0 + flowchartPortSep }),
-              let gutterWest = realFrames.map(crossLo).min().map({ $0 - flowchartPortSep }) else { return }
+        guard let gutterEast = (realFrames + obstacles).map(crossHi).max().map({ $0 + flowchartPortSep }),
+              let gutterWest = (realFrames + obstacles).map(crossLo).min().map({ $0 - flowchartPortSep }) else { return }
 
         // Straight (orthogonal) segment (a,b) travels >6pt inside rect r's
         // interior? On the axis the segment TRAVELS along, the clipped overlap
@@ -1185,6 +1874,11 @@ extension DiagramLayoutEngine {
         }
         func nodeClear(_ route: [CGPoint], skip: Set<String>) -> Bool {
             for (id, f) in frames where realIDs.contains(id) && !skip.contains(id) {
+                for k in 0..<(route.count - 1) where passesThrough(route[k], route[k + 1], f) {
+                    return false
+                }
+            }
+            for f in obstacles {
                 for k in 0..<(route.count - 1) where passesThrough(route[k], route[k + 1], f) {
                     return false
                 }
@@ -1286,7 +1980,8 @@ extension DiagramLayoutEngine {
     /// end is an interior bend is moved, so a run anchored on a node border never
     /// detaches; when both are movable the longer run's track wins (least visual
     /// change). A few passes let a collapse that exposes another tiny jog settle.
-    static func straightenJogs(_ routes: inout [[CGPoint]], horizontal: Bool, maxJog: CGFloat) {
+    static func straightenJogs(_ routes: inout [[CGPoint]], horizontal: Bool, maxJog: CGFloat, endRun: CGFloat = 0,
+                               decisions: [CGRect] = []) {
         func cross(_ p: CGPoint) -> CGFloat { horizontal ? p.y : p.x }
         func main(_ p: CGPoint) -> CGFloat { horizontal ? p.x : p.y }
         func setCross(_ p: CGPoint, _ c: CGFloat) -> CGPoint {
@@ -1314,6 +2009,17 @@ extension DiagramLayoutEngine {
                     else if afterMovable { moveAfter = true }
                     else if beforeMovable { moveAfter = false }
                     else { continue }                              // neither: can't straighten safely
+                    // Nor where that shortens a run off a node below an end
+                    // run: the end would read as a hook (but a decision's
+                    // branches fork at its vertex, and may at once).
+                    func hooks(_ tip: CGPoint, _ old: CGPoint, _ new: CGPoint) -> Bool {
+                        guard !decisions.contains(where: { $0.insetBy(dx: -1, dy: -1).contains(tip) }) else { return false }
+                        let was = hypot(old.x - tip.x, old.y - tip.y), now = hypot(new.x - tip.x, new.y - tip.y)
+                        return now < was && now < endRun
+                    }
+                    if moveAfter, k + 2 == pts.count - 2,
+                       hooks(pts[pts.count - 1], d, setCross(d, cross(b))) { continue }
+                    if !moveAfter, k - 1 == 1, hooks(pts[0], a, setCross(a, cross(c))) { continue }
                     if moveAfter {                                 // after-run onto the before track
                         pts[k + 1] = setCross(c, cross(b))
                         pts[k + 2] = setCross(d, cross(b))
@@ -1840,5 +2546,86 @@ extension DiagramLayoutEngine {
                 }
             }
         }
+    }
+}
+
+/// Boxes (or points, as empty boxes) by index on a uniform grid, for the
+/// caption placer: `near` gives every item whose box shares a cell with a
+/// query box, in index order. That's a superset of the items the box
+/// touches, so a caller that still tests each one exactly loses nothing. A
+/// box too large or not finite to grid goes on every query's list instead.
+struct PlacementGrid {
+    private struct Cell: Hashable { let x: Int; let y: Int }
+    /// The cell size for boxes; points, which cluster along routes, use a
+    /// finer one (`init(points:)`).
+    private static let boxCell: CGFloat = 64
+    private static let pointCell: CGFloat = 8
+    private let size: CGFloat
+    /// Whether every item is a point, so each lies in exactly one cell.
+    private let pointsOnly: Bool
+    /// The most cells a box may cover before it's treated as everywhere.
+    private static let maxCells = 4096
+    private var cells: [Cell: [Int]] = [:]
+    private var everywhere: [Int] = []
+
+    init(_ boxes: [CGRect]) {
+        size = Self.boxCell
+        pointsOnly = false
+        for (index, box) in boxes.enumerated() { insert(index, box) }
+    }
+
+    /// Points, each in exactly one cell, so `count(in:where:)` can count
+    /// them without collecting or sorting.
+    init(points: [CGPoint]) {
+        size = Self.pointCell
+        pointsOnly = true
+        for (index, point) in points.enumerated() { insert(index, CGRect(origin: point, size: .zero)) }
+    }
+
+    /// How many items in the cells `box` covers satisfy `match` (every item,
+    /// if `box` can't be gridded). Points only: each is counted once.
+    func count(in box: CGRect, where match: (Int) -> Bool) -> Int {
+        precondition(pointsOnly, "count(in:where:) counts points, which lie in one cell each")
+        guard let span = span(box) else {
+            return cells.values.reduce(0) { $0 + $1.filter(match).count } + everywhere.filter(match).count
+        }
+        var n = everywhere.filter(match).count
+        for x in span.x { for y in span.y { for k in cells[Cell(x: x, y: y)] ?? [] where match(k) { n += 1 } } }
+        return n
+    }
+
+    /// The cells `box` covers, or nil if it's too large or not finite.
+    private func span(_ box: CGRect) -> (x: ClosedRange<Int>, y: ClosedRange<Int>)? {
+        let bounds = [box.minX, box.maxX, box.minY, box.maxY].map { $0 / size }
+        guard bounds.allSatisfy({ $0.isFinite && abs($0) < 1e9 }) else { return nil }
+        let x = Int(bounds[0].rounded(.down))...Int(bounds[1].rounded(.down))
+        let y = Int(bounds[2].rounded(.down))...Int(bounds[3].rounded(.down))
+        return x.count * y.count <= Self.maxCells ? (x, y) : nil
+    }
+
+    mutating func insert(_ index: Int, _ box: CGRect) {
+        guard let span = span(box) else { everywhere.append(index); return }
+        for x in span.x { for y in span.y { cells[Cell(x: x, y: y), default: []].append(index) } }
+    }
+
+    /// Every item whose box shares a cell with `box` (all of them, if `box`
+    /// can't be gridded), ascending, each once.
+    func near(_ box: CGRect) -> [Int] {
+        guard let span = span(box) else {
+            return (cells.values.flatMap { $0 } + everywhere).sorted().uniqued()
+        }
+        var found = everywhere
+        for x in span.x { for y in span.y { found += cells[Cell(x: x, y: y)] ?? [] } }
+        return found.sorted().uniqued()
+    }
+}
+
+private extension Array where Element == Int {
+    /// A sorted array without its repeats.
+    func uniqued() -> [Int] {
+        var out: [Int] = []
+        out.reserveCapacity(count)
+        for v in self where out.last != v { out.append(v) }
+        return out
     }
 }
